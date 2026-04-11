@@ -1,50 +1,75 @@
-# [PROJECT_NAME] Constitution
-<!-- Example: Spec Constitution, TaskFlow Constitution, etc. -->
+# GuardianCopy（卫士拷贝）Constitution
+
+## 项目简介（Project Brief）
+
+- 项目名称：GuardianCopy（卫士拷贝）
+- 项目目标：使用 Rust 开发工业级内存卡安全拷贝工具，核心聚焦数据绝对完整性、极致传输性能与恶劣硬件条件下的高鲁棒性。
+- 技术栈：
+  - 后端核心：Rust
+  - 前端 UI：Slint 或 iced（原生 Rust GUI，非 Web）
+  - 哈希算法：BLAKE3
+  - 并发模型：基于多线程的生产者-消费者模型
 
 ## Core Principles
 
-### [PRINCIPLE_1_NAME]
-<!-- Example: I. Library-First -->
-[PRINCIPLE_1_DESCRIPTION]
-<!-- Example: Every feature starts as a standalone library; Libraries must be self-contained, independently testable, documented; Clear purpose required - no organizational-only libraries -->
+### I. 数据完整性优先（不可妥协）
+任何拷贝任务必须以“正确性”高于“速度”为前提。所有写入均应支持写后校验（Write-Verify），且默认启用。  
+实现要求：
+- 文件级别校验默认使用 BLAKE3；
+- 校验失败必须标记为失败任务，不得静默通过；
+- 任何“跳过校验”的路径必须是显式用户操作，并在审计日志中留痕。
 
-### [PRINCIPLE_2_NAME]
-<!-- Example: II. CLI Interface -->
-[PRINCIPLE_2_DESCRIPTION]
-<!-- Example: Every library exposes functionality via CLI; Text in/out protocol: stdin/args → stdout, errors → stderr; Support JSON + human-readable formats -->
+### II. 失败可恢复与可继续
+系统在异常中断（断电、拔卡、进程崩溃）后应可恢复。  
+实现要求：
+- 必须维护可持久化的进度状态（文件、块、目标盘维度）；
+- 重启后支持断点续传，避免重复拷贝已确认成功的数据；
+- 状态文件损坏时应降级处理（例如只恢复已确认部分），不得导致数据误判成功。
 
-### [PRINCIPLE_3_NAME]
-<!-- Example: III. Test-First (NON-NEGOTIABLE) -->
-[PRINCIPLE_3_DESCRIPTION]
-<!-- Example: TDD mandatory: Tests written → User approved → Tests fail → Then implement; Red-Green-Refactor cycle strictly enforced -->
+### III. 鲁棒性与容错闭环
+硬件不可靠是常态，不是例外。  
+实现要求：
+- 读写异常具备重试机制（默认 3 次，可配置）；
+- 单文件失败不得中断全任务，必须记录失败并继续后续队列；
+- 坏块/坏文件必须形成结构化报告并可在 UI 中实时查看。
 
-### [PRINCIPLE_4_NAME]
-<!-- Example: IV. Integration Testing -->
-[PRINCIPLE_4_DESCRIPTION]
-<!-- Example: Focus areas requiring integration tests: New library contract tests, Contract changes, Inter-service communication, Shared schemas -->
+### IV. 可观测性与可审计
+每次拷贝都必须可追溯、可解释、可复盘。  
+实现要求：
+- 提供实时指标：吞吐、剩余时间、错误计数、校验状态；
+- 任务结束自动生成 Markdown/TXT 审计报告；
+- 报告至少包含：源路径、目标路径、时间窗口、成功/失败文件、重试统计、校验摘要。
 
-### [PRINCIPLE_5_NAME]
-<!-- Example: V. Observability, VI. Versioning & Breaking Changes, VII. Simplicity -->
-[PRINCIPLE_5_DESCRIPTION]
-<!-- Example: Text I/O ensures debuggability; Structured logging required; Or: MAJOR.MINOR.BUILD format; Or: Start simple, YAGNI principles -->
+### V. 性能受约束地优化
+性能优化必须建立在正确性与稳定性达标之后。  
+实现要求：
+- 并发流水线使用有界缓冲，防止内存失控；
+- 关键性能优化（如 O_DIRECT / NO_BUFFERING）必须具备平台兼容兜底；
+- 任何优化引入行为变化时，必须附带基准与回归验证结论。
 
-## [SECTION_2_NAME]
-<!-- Example: Additional Constraints, Security Requirements, Performance Standards, etc. -->
+## 技术与实现约束
 
-[SECTION_2_CONTENT]
-<!-- Example: Technology stack requirements, compliance standards, deployment policies, etc. -->
+- 核心引擎与 UI 分离：复制/校验逻辑不得耦合在界面层。
+- Rust 为唯一核心实现语言；禁止引入破坏内存安全的非必要 `unsafe`。
+- GUI 采用原生 Rust 框架（Slint 或 iced）；UI 线程不得执行重 I/O。
+- 时间戳与元数据保留（创建/修改时间、EXIF）为默认行为，不可省略。
+- 一源多目标写入时，各目标必须独立校验并独立出具结果。
 
-## [SECTION_3_NAME]
-<!-- Example: Development Workflow, Review Process, Quality Gates, etc. -->
+## 开发与质量门禁
 
-[SECTION_3_CONTENT]
-<!-- Example: Code review requirements, testing gates, deployment approval process, etc. -->
+- 新功能合并前至少通过：
+  - 单元测试（核心算法与状态机）；
+  - 集成测试（读-写-回读校验主链路）；
+  - 异常路径测试（重试、断点续传、坏块跳过）。
+- 对完整性、恢复性、审计能力有影响的改动，必须附测试说明与示例报告。
+- PR 评审必须显式检查：是否破坏默认校验、是否破坏断点续传、是否降低可观测性。
 
 ## Governance
-<!-- Example: Constitution supersedes all other practices; Amendments require documentation, approval, migration plan -->
 
-[GOVERNANCE_RULES]
-<!-- Example: All PRs/reviews must verify compliance; Complexity must be justified; Use [GUIDANCE_FILE] for runtime development guidance -->
+本宪章高于实现细节文档与临时开发习惯。若存在冲突，以本宪章为准。  
+修订规则：
+- 任何宪章变更必须通过独立变更说明，包含变更动机、风险评估、迁移方案；
+- 版本遵循语义化：破坏性原则调整升 MAJOR，新增原则升 MINOR，措辞澄清升 PATCH；
+- 每个里程碑发布前需执行一次宪章符合性复核。
 
-**Version**: [CONSTITUTION_VERSION] | **Ratified**: [RATIFICATION_DATE] | **Last Amended**: [LAST_AMENDED_DATE]
-<!-- Example: Version: 2.1.1 | Ratified: 2025-06-13 | Last Amended: 2025-07-16 -->
+**Version**: 1.1.0 | **Ratified**: 2026-04-10 | **Last Amended**: 2026-04-10

@@ -1,0 +1,242 @@
+import { VerticalBox, HorizontalBox, Button, LineEdit } from "std-widgets.slint";
+
+export component MainWindow inherits Window {
+    title: "GuardianCopy - 卫士拷贝";
+    width: 980px;
+    height: 700px;
+    background: #f3f6fb;
+
+    in-out property <string> source_path: "";
+    in-out property <[string]> target_paths: [];
+    in-out property <bool> is_copying: false;
+    in-out property <string> status_text: "就绪";
+    in-out property <string> speed_text: "0 B/s";
+    in-out property <string> eta_text: "--";
+    in-out property <string> hash_status_text: "待开始";
+    in-out property <int> error_count: 0;
+    in-out property <float> progress_ratio: 0;
+    in-out property <string> progress_line_text: "[----------] 0.00%";
+    in-out property <string> terminal_line: "等待任务开始...";
+    in-out property <string> version_text: "v0.1.0";
+
+    callback choose_source();
+    callback add_target();
+    callback remove_target(int);
+    callback start_copy();
+    callback cancel_copy();
+
+    VerticalBox {
+        spacing: 12px;
+        padding: 14px;
+
+        Rectangle {
+            border-width: 0;
+            border-radius: 12px;
+            background: #0b1220;
+            height: 78px;
+
+            VerticalBox {
+                padding: 14px;
+                spacing: 2px;
+                Text {
+                    text: "GuardianCopy / 卫士拷贝";
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: #f8fafc;
+                }
+                Text {
+                    text: "Industrial Secure Copy Console";
+                    color: #94a3b8;
+                    font-size: 13px;
+                }
+                Text {
+                    text: "版本: " + root.version_text;
+                    color: #60a5fa;
+                    font-size: 12px;
+                }
+            }
+        }
+
+        Rectangle {
+            border-width: 1px;
+            border-color: #dbe3ef;
+            border-radius: 12px;
+            background: #ffffff;
+
+            VerticalBox {
+                padding: 12px;
+                spacing: 8px;
+
+                Text {
+                    text: "源路径";
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: #111827;
+                }
+
+                HorizontalBox {
+                    spacing: 8px;
+
+                    LineEdit {
+                        text: root.source_path;
+                        read-only: true;
+                        placeholder-text: "请选择源目录";
+                    }
+                    Button {
+                        text: "选择源路径";
+                        enabled: !root.is_copying;
+                        clicked => {
+                            root.choose_source();
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            border-width: 1px;
+            border-color: #dbe3ef;
+            border-radius: 12px;
+            background: #ffffff;
+
+            VerticalBox {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalBox {
+                    spacing: 8px;
+
+                    Text {
+                        text: "目标路径（支持多个）";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: #111827;
+                    }
+
+                    Button {
+                        text: "添加目标";
+                        enabled: !root.is_copying;
+                        clicked => {
+                            root.add_target();
+                        }
+                    }
+                }
+
+                if (root.target_paths.length == 0) : Text {
+                    text: "尚未添加目标路径";
+                    color: #64748b;
+                }
+
+                for target[index] in root.target_paths : Rectangle {
+                    border-width: 1px;
+                    border-color: #e2e8f0;
+                    border-radius: 8px;
+                    background: #ffffff;
+                    height: 46px;
+
+                    HorizontalBox {
+                        padding: 8px;
+                        spacing: 8px;
+
+                        Text {
+                            text: target;
+                            vertical-alignment: center;
+                            color: #111827;
+                        }
+                        Button {
+                            text: "移除";
+                            enabled: !root.is_copying;
+                            clicked => {
+                                root.remove_target(index);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: #e2e8f0;
+        }
+
+        Rectangle {
+            border-width: 1px;
+            border-color: #dbe3ef;
+            border-radius: 12px;
+            background: #ffffff;
+
+            VerticalBox {
+                padding: 12px;
+                spacing: 6px;
+
+                Text {
+                    text: "执行看板";
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: #111827;
+                }
+
+                Rectangle {
+                    border-width: 1px;
+                    border-color: #dbe3ef;
+                    border-radius: 8px;
+                    background: #f8fafc;
+                    height: 28px;
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width * root.progress_ratio;
+                        height: parent.height;
+                        border-radius: 8px;
+                        background: #3b82f6;
+                    }
+                }
+
+                Text { text: root.progress_line_text; color: #0f172a; font-family: "Menlo"; }
+                Text { text: "状态: " + root.status_text; color: #111827; }
+                Text { text: "实时速度: " + root.speed_text; color: #111827; }
+                Text { text: "预计剩余: " + root.eta_text; color: #111827; }
+                Text { text: "哈希状态: " + root.hash_status_text; color: #111827; }
+                Text { text: "错误计数: " + root.error_count; color: #111827; }
+
+                Rectangle {
+                    border-width: 1px;
+                    border-color: #dbe3ef;
+                    border-radius: 8px;
+                    background: #0b1220;
+                    height: 56px;
+                    Text {
+                        x: 10px;
+                        y: 8px;
+                        text: "> " + root.terminal_line;
+                        color: #86efac;
+                        font-family: "Menlo";
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        HorizontalBox {
+            spacing: 8px;
+            alignment: end;
+
+            Button {
+                text: root.is_copying ? "拷贝中..." : "开始拷贝";
+                enabled: root.source_path != "" && root.target_paths.length > 0 && !root.is_copying;
+                clicked => {
+                    root.start_copy();
+                }
+            }
+
+            Button {
+                text: "中断拷贝";
+                enabled: root.is_copying;
+                clicked => {
+                    root.cancel_copy();
+                }
+            }
+        }
+    }
+}

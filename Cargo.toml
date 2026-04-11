@@ -1,0 +1,29 @@
+[package]
+name = "memory-copy-tool"
+version = "0.1.0"
+edition = "2021"
+description = "GuardianCopy industrial secure memory card copy tool"
+license = "Proprietary"
+repository = "https://example.com/guardiancopy"
+
+[dependencies]
+slint = "1"
+rfd = "0.15"
+blake3 = "1"
+filetime = "0.2"
+
+[build-dependencies]
+slint-build = "1"
+
+[package.metadata.bundle]
+name = "GuardianCopy"
+identifier = "com.guardiancopy.app"
+category = "Productivity"
+short_description = "Secure high-performance memory card copy tool"
+long_description = """
+GuardianCopy is an industrial-grade secure copy tool focused on integrity,
+robustness, and high throughput for memory card workflows.
+"""
+# Replace these with real icon files before packaging.
+icon = ["assets/icon.icns", "assets/icon.ico"]
+copyright = "Copyright (c) 2026 GuardianCopy"

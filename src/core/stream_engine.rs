@@ -1,0 +1,146 @@
+use std::fmt::{Display, Formatter};
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::Path;
+
+pub const DEFAULT_BLOCK_SIZE: usize = 8 * 1024 * 1024;
+pub const MIN_BLOCK_SIZE: usize = 1024 * 1024;
+pub const MAX_BLOCK_SIZE: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashResult {
+    pub bytes_read: u64,
+    pub blake3_hex: String,
+}
+
+#[derive(Debug)]
+pub enum StreamEngineError {
+    InvalidBlockSize { provided: usize },
+    Io(std::io::Error),
+}
+
+impl Display for StreamEngineError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidBlockSize { provided } => {
+                write!(
+                    f,
+                    "invalid block size {provided}, expected between {MIN_BLOCK_SIZE} and {MAX_BLOCK_SIZE}"
+                )
+            }
+            Self::Io(err) => write!(f, "io error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for StreamEngineError {}
+
+impl From<std::io::Error> for StreamEngineError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+pub fn hash_file_buffered(path: &Path, block_size: usize) -> Result<HashResult, StreamEngineError> {
+    hash_file_buffered_with_progress(path, block_size, |_bytes| {})
+}
+
+pub fn hash_file_buffered_with_progress<F>(
+    path: &Path,
+    block_size: usize,
+    mut on_block_read: F,
+) -> Result<HashResult, StreamEngineError>
+where
+    F: FnMut(u64),
+{
+    validate_block_size(block_size)?;
+
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(block_size, file);
+    let mut hasher = blake3::Hasher::new();
+    let mut total_bytes = 0_u64;
+    let mut buffer = vec![0_u8; block_size];
+
+    loop {
+        let bytes_in_block = reader.read(&mut buffer)?;
+        if bytes_in_block == 0 {
+            break;
+        }
+
+        hasher.update(&buffer[..bytes_in_block]);
+        total_bytes += bytes_in_block as u64;
+        on_block_read(total_bytes);
+    }
+
+    Ok(HashResult {
+        bytes_read: total_bytes,
+        blake3_hex: hasher.finalize().to_hex().to_string(),
+    })
+}
+
+fn validate_block_size(block_size: usize) -> Result<(), StreamEngineError> {
+    if (MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) {
+        Ok(())
+    } else {
+        Err(StreamEngineError::InvalidBlockSize {
+            provided: block_size,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn hashes_file_with_expected_blake3() {
+        let file_path = create_temp_file_with_bytes(b"guardian-copy-stream-hash").unwrap();
+        let result = hash_file_buffered(&file_path, DEFAULT_BLOCK_SIZE).unwrap();
+
+        let expected = blake3::hash(b"guardian-copy-stream-hash").to_hex().to_string();
+        assert_eq!(result.bytes_read, 25);
+        assert_eq!(result.blake3_hex, expected);
+    }
+
+    #[test]
+    fn rejects_invalid_block_size() {
+        let file_path = create_temp_file_with_bytes(b"test").unwrap();
+        let error = hash_file_buffered(&file_path, 128).unwrap_err();
+
+        assert!(matches!(
+            error,
+            StreamEngineError::InvalidBlockSize { .. }
+        ));
+    }
+
+    #[test]
+    fn reports_progress_for_each_block_read() {
+        let payload = vec![1_u8; MIN_BLOCK_SIZE + (MIN_BLOCK_SIZE / 2)];
+        let file_path = create_temp_file_with_bytes(&payload).unwrap();
+
+        let mut progress_events = Vec::new();
+        let result = hash_file_buffered_with_progress(&file_path, MIN_BLOCK_SIZE, |bytes| {
+            progress_events.push(bytes);
+        })
+        .unwrap();
+
+        assert_eq!(result.bytes_read as usize, payload.len());
+        assert_eq!(progress_events.len(), 2);
+        assert_eq!(progress_events[0] as usize, MIN_BLOCK_SIZE);
+        assert_eq!(progress_events[1] as usize, payload.len());
+    }
+
+    fn create_temp_file_with_bytes(bytes: &[u8]) -> Result<PathBuf, std::io::Error> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("guardiancopy_test_{stamp}.bin"));
+        let mut file = File::create(&path)?;
+        file.write_all(bytes)?;
+        Ok(path)
+    }
+}
