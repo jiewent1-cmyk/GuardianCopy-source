@@ -81,6 +81,11 @@ impl Mount {
         Some(Self { point, identity })
     }
 
+    #[cfg(test)]
+    pub fn unplugged() -> Self {
+        Self { point: "/Volumes/not there".into(), identity: Identity::Size(1) }
+    }
+
     /// Whether this same volume is mounted right now, at the same place.
     pub fn is_online(&self) -> bool {
         Self::of(&self.point).as_ref() == Some(self)

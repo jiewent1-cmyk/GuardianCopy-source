@@ -118,7 +118,7 @@ pub fn copy_with_retry(
             let target = &targets[i];
             results[i] = match result {
                 Err(err @ (PipelineError::Io(_) | PipelineError::Source(_))) => {
-                    let wait = err.is_device_error();
+                    let wait = err.is_device_error() || (attempt == max_attempts && err.is_missing());
                     if went_offline(target.mount, wait && matches!(err, PipelineError::Io(_))) {
                         target.progress.rewind(Phase::Offline);
                         Some(Attempt::TargetLost)

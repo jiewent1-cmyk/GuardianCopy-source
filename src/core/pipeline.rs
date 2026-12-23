@@ -47,12 +47,20 @@ impl std::error::Error for PipelineError {}
 impl PipelineError {
     /// The device itself did not answer. macOS reports this a moment before the volume disappears.
     pub fn is_device_error(&self) -> bool {
-        let err = match self {
-            Self::Source(err) => err,
-            Self::Io(err) => err,
-            _ => return false,
-        };
-        matches!(err.raw_os_error(), Some(libc::EIO | libc::ENXIO | libc::ENODEV))
+        matches!(self.os_error(), Some(libc::EIO | libc::ENXIO | libc::ENODEV))
+    }
+
+    /// The file or folder is gone, which also happens while a volume is being unmounted.
+    pub fn is_missing(&self) -> bool {
+        matches!(self.os_error(), Some(libc::ENOENT | libc::EBADF | libc::ESTALE | libc::ENOTCONN))
+    }
+
+    fn os_error(&self) -> Option<i32> {
+        match self {
+            Self::Source(err) => err.raw_os_error(),
+            Self::Io(err) => err.raw_os_error(),
+            _ => None,
+        }
     }
 }
 

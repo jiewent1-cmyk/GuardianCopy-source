@@ -229,6 +229,8 @@ impl Session {
                 missed.extend(self.check_targets(work));
                 let (ready, unplugged): (Vec<usize>, Vec<usize>) = open.iter().partition(|t| !work.offline[**t]);
                 later.extend(unplugged);
+                // From here on each target is in only one of the two lists.
+                open.clone_from(&ready);
                 if ready.is_empty() {
                     break;
                 }
@@ -498,7 +500,7 @@ pub fn scan(root: &Path, mut keep_going: impl FnMut(usize, u64) -> bool) -> std:
     }
 
     found.files.sort_by(|a, b| a.relative.cmp(&b.relative));
-    let companions: Vec<bool> = found.files.iter().map(|f| is_companion(root, f, &found.files)).collect();
+    let companions: Vec<bool> = found.files.iter().map(|f| is_companion(root, f)).collect();
     let mut left_out = companions.iter();
     found.files.retain(|_| !left_out.next().unwrap_or(&false));
     found.companions = companions.len() - found.files.len();
@@ -507,14 +509,15 @@ pub fn scan(root: &Path, mut keep_going: impl FnMut(usize, u64) -> bool) -> std:
 
 /// On drives without extended attributes macOS keeps them in a `._name` file next to `name`.
 /// It writes the same files on the target by itself, so copying them only causes clashes.
-fn is_companion(root: &Path, file: &SourceFile, sorted: &[SourceFile]) -> bool {
+fn is_companion(root: &Path, file: &SourceFile) -> bool {
     const APPLE_DOUBLE: [u8; 4] = [0, 5, 0x16, 7];
     let Some(owner) = file.relative.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("._")) else {
         return false;
     };
-    let owner = file.relative.with_file_name(owner);
+    // Folders have them too.
+    let owner = root.join(&file.relative).with_file_name(owner);
     let mut magic = [0; 4];
-    sorted.binary_search_by(|f| f.relative.cmp(&owner)).is_ok()
+    owner.symlink_metadata().is_ok()
         && fs::File::open(root.join(&file.relative)).and_then(|mut f| f.read_exact(&mut magic)).is_ok()
         && magic == APPLE_DOUBLE
 }
@@ -608,11 +611,38 @@ mod tests {
     }
 
     #[test]
+    fn an_unplugged_target_is_owed_each_file_once() {
+        let (source, a, b) = (temp_dir("owed_src"), temp_dir("owed_a"), temp_dir("owed_b"));
+        fs::write(source.join("1.NEF"), b"data").unwrap();
+        let mut session = Session::new(source.clone(), vec![a.clone(), b.clone()], scan_all(&source), Vec::new());
+        session.target_mounts[0] = Some(Mount::unplugged());
+        let mut work = Work { results: vec![Vec::new()], offline: vec![false; 2] };
+
+        let owed = session.copy_files(vec![(0, vec![0, 1])], &mut work);
+        assert_eq!(owed, [(0, vec![0])]);
+        assert!(b.join("1.NEF").exists() && !a.join("1.NEF").exists());
+        assert_eq!(session.targets[0].phase(), Phase::Offline);
+        assert_eq!(session.copy_files(owed, &mut work), [(0, vec![0])]);
+
+        session.target_mounts[0] = Mount::of(&a);
+        assert!(session.copy_files(vec![(0, vec![0])], &mut work).is_empty());
+        assert_eq!(session.file_phase(0), Phase::Done);
+
+        // A file the drive forgot while it was unplugged is copied again.
+        fs::remove_file(a.join("1.NEF")).unwrap();
+        session.mark_offline(0, &mut work);
+        assert_eq!(session.check_targets(&mut work), [(0, vec![0])]);
+        assert_eq!((session.targets[0].succeeded(), session.file_phase(0)), (0, Phase::Pending));
+    }
+
+    #[test]
     fn only_real_companion_files_are_left_out() {
         let root = temp_dir("companions");
+        fs::create_dir_all(root.join("DCIM")).unwrap();
         for (name, content) in [
             ("1.NEF", &b"photo"[..]),
             ("._1.NEF", &[0, 5, 0x16, 7, 0, 2]),
+            ("._DCIM", &[0, 5, 0x16, 7, 0, 2]),
             ("2.NEF", b"photo"),
             ("._2.NEF", b"not one"),
             ("._3.NEF", &[0, 5, 0x16, 7, 0, 2]),
@@ -622,7 +652,7 @@ mod tests {
         let found = scan(&root, |_, _| true).unwrap().unwrap();
         let names: Vec<_> = found.files.iter().map(|f| f.relative.to_str().unwrap()).collect();
         assert_eq!(names, ["._2.NEF", "._3.NEF", "1.NEF", "2.NEF"]);
-        assert_eq!(found.companions, 1);
+        assert_eq!(found.companions, 2);
     }
 
     fn hdiutil(args: &[&str]) {
@@ -677,6 +707,13 @@ mod tests {
             until("the other target is complete", &|| session.targets[1].succeeded() == 60);
             until("waiting for the target", &|| session.waiting().is_some());
             assert!(session.finish().is_none());
+            // Unplugged once more while it catches up.
+            let before = session.targets[0].succeeded();
+            attach("DISK");
+            until("catching up", &|| session.targets[0].succeeded() >= before + 5);
+            detach("DISK");
+            // On a slow machine the rest may be copied before the drive is gone.
+            until("waiting for the target again", &|| session.waiting().is_some() || session.finish().is_some());
             attach("DISK");
         });
         let finish = session.finish().unwrap();
