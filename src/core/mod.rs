@@ -7,3 +7,4 @@ pub mod progress;
 pub mod volumes;
 pub mod placement;
 pub mod uncached;
+pub mod awake;

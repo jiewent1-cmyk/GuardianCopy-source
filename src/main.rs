@@ -12,8 +12,8 @@ mod core;
 mod session;
 
 use crate::core::progress::Phase;
-use crate::core::volumes::{disk_space, list_volumes, mounted_names, Volume};
-use session::{scan, target_inside_source, Event, Finish, Level, Session, SourceFile};
+use crate::core::volumes::{disk_space, list_volumes, mounted_names, shortfalls, space_need, Volume};
+use session::{scan, target_inside_source, Event, Finish, Level, Scan, Session, SourceFile};
 
 slint::include_modules!();
 
@@ -30,7 +30,12 @@ struct App {
     source: Option<PathBuf>,
     /// `None` while scanning or when the scan failed.
     files: Option<Arc<Vec<SourceFile>>>,
+    /// Places in the source that the scan could not read.
+    unreadable: Vec<String>,
     target_roots: Vec<PathBuf>,
+    /// Bytes each target is short of, or why it cannot be used. `None` while that is checked.
+    space: Option<Vec<Result<u64, String>>>,
+    space_id: u64,
     volumes: Vec<Volume>,
     mounts: Vec<OsString>,
     scan_id: Arc<AtomicU64>,
@@ -46,8 +51,6 @@ struct App {
 
 struct Run {
     session: Arc<Session>,
-    /// First file whose final state is not on screen yet.
-    next_unsettled: usize,
     /// (time, total written, total verified)
     history: Vec<(Instant, u64, u64)>,
     speeds: Vec<(f64, f64)>,
@@ -74,7 +77,10 @@ fn main() -> Result<(), slint::PlatformError> {
         ui: ui.as_weak(),
         source: None,
         files: None,
+        unreadable: Vec::new(),
         target_roots: Vec::new(),
+        space: None,
+        space_id: 0,
         volumes: Vec::new(),
         mounts: mounted_names(),
         scan_id: Arc::default(),
@@ -115,8 +121,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let index = index as usize;
             if !app.running() && index < app.target_roots.len() {
                 app.target_roots.remove(index);
-                app.rebuild_targets();
-                app.refresh_hint(ui);
+                app.check_space(ui);
             }
         });
     });
@@ -198,9 +203,14 @@ fn watch_mounts() {
         let names = mounted_names();
         let _ = slint::invoke_from_event_loop(move || {
             let mut changed = false;
-            with_app(|app, _| {
+            with_app(|app, ui| {
                 changed = app.mounts != names;
                 app.mounts = names;
+                // Space may have been freed, or a missing drive connected.
+                let blocked = |s: &Vec<Result<u64, String>>| s.iter().any(|t| *t != Ok(0));
+                if !app.running() && app.space.as_ref().is_some_and(blocked) {
+                    app.check_space(ui);
+                }
             });
             if changed {
                 load_volumes();
@@ -247,8 +257,7 @@ impl App {
         ui.set_kinds(ModelRc::default());
         ui.set_matrix_note("".into());
         self.reset_progress(ui);
-        self.rebuild_targets();
-        self.refresh_hint(ui);
+        self.check_space(ui);
 
         // A newer selection makes the older scan stop.
         let id = self.scan_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -280,10 +289,10 @@ impl App {
         });
     }
 
-    fn scan_finished(&mut self, ui: &MainWindow, result: std::io::Result<Option<Vec<SourceFile>>>) {
+    fn scan_finished(&mut self, ui: &MainWindow, result: std::io::Result<Option<Scan>>) {
         ui.set_scanning(false);
-        let files = match result {
-            Ok(Some(files)) => files,
+        let Scan { files, unreadable, companions } = match result {
+            Ok(Some(scan)) => scan,
             Ok(None) => return,
             Err(err) => {
                 ui.set_source_summary(format!("扫描失败：{err}").into());
@@ -292,32 +301,72 @@ impl App {
             }
         };
         let total: u64 = files.iter().map(|f| f.bytes).sum();
-        ui.set_source_summary(format!("{} 个文件，{}", files.len(), bytes_text(total)).into());
+        let mut summary = format!("{} 个文件，{}", files.len(), bytes_text(total));
+        if !unreadable.is_empty() {
+            summary += &format!("；{} 处读不了", unreadable.len());
+        }
+        ui.set_source_summary(summary.into());
         ui.set_kinds(ModelRc::new(VecModel::from(kind_items(&files, total))));
         self.files = Some(Arc::new(files));
+        self.unreadable = unreadable;
         self.reset_progress(ui);
-        self.rebuild_targets();
-        self.refresh_hint(ui);
+        if companions > 0 {
+            self.push_log(Duration::ZERO, 0, format!("跳过 {companions} 个 macOS 自动生成的 ._ 附属文件"));
+        }
+        for place in &self.unreadable {
+            self.push_log(Duration::ZERO, 2, format!("读不了，不会拷贝：{place}"));
+        }
+        self.check_space(ui);
     }
 
     fn add_target(&mut self, ui: &MainWindow, path: PathBuf) {
         if !self.running() && !self.target_roots.contains(&path) {
             self.target_roots.push(path);
-            self.rebuild_targets();
-            self.refresh_hint(ui);
+            self.check_space(ui);
         }
     }
 
-    fn total_bytes(&self) -> u64 {
-        self.files.iter().flat_map(|files| files.iter()).map(|f| f.bytes).sum()
+    /// Finds out in the background whether everything fits. It looks at every file on every
+    /// target, because a card that was copied halfway needs less space than its full size.
+    fn check_space(&mut self, ui: &MainWindow) {
+        self.space_id += 1;
+        // A repeated check keeps the old answer on screen until the new one is there.
+        if self.space.as_ref().is_some_and(|s| s.len() != self.target_roots.len()) || self.files.is_none() {
+            self.space = None;
+        }
+        self.rebuild_targets();
+        self.refresh_hint(ui);
+        let Some(files) = self.files.clone().filter(|_| !self.target_roots.is_empty()) else { return };
+        let (id, roots) = (self.space_id, self.target_roots.clone());
+        std::thread::spawn(move || {
+            let needs: Vec<_> = roots
+                .iter()
+                .map(|root| space_need(root, files.iter().map(|f| (root.join(&f.relative), f.bytes))))
+                .collect();
+            let known: Vec<_> = needs.iter().flatten().copied().collect();
+            let mut short = shortfalls(&known).into_iter();
+            let space = needs
+                .into_iter()
+                .map(|need| need.map(|_| short.next().unwrap_or(0)).map_err(|err| err.to_string()))
+                .collect();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app, ui| {
+                    if app.space_id == id && !app.running() {
+                        app.space = Some(space);
+                        app.rebuild_targets();
+                        app.refresh_hint(ui);
+                    }
+                })
+            });
+        });
     }
 
     fn rebuild_targets(&mut self) {
-        let need = self.total_bytes();
         let items: Vec<TargetItem> = self
             .target_roots
             .iter()
-            .map(|root| {
+            .enumerate()
+            .map(|(index, root)| {
                 let space = disk_space(root);
                 let mut item = TargetItem {
                     name: folder_name(root).into(),
@@ -327,9 +376,12 @@ impl App {
                 match space {
                     Some((_, available)) => {
                         item.space = format!("可用 {}", bytes_text(available)).into();
-                        if need > available {
-                            let missing = bytes_text(need - available);
-                            item.warning = format!("空间可能不足，还差 {missing}").into();
+                        match self.space.as_ref().and_then(|s| s.get(index)) {
+                            Some(Ok(missing)) if *missing > 0 => {
+                                item.warning = format!("空间不足，还差 {}", bytes_text(*missing)).into();
+                            }
+                            Some(Err(err)) => item.warning = format!("目标无法使用：{err}").into(),
+                            _ => {}
                         }
                     }
                     None => item.warning = "目标无法访问，请检查硬盘是否已连接".into(),
@@ -353,6 +405,11 @@ impl App {
             (Some(_), Some(files)) if files.is_empty() => (false, "数据源里没有文件".to_string()),
             _ if self.target_roots.is_empty() => (false, "再添加至少一个拷贝目标".to_string()),
             (Some(source), _) if inside(source) => (false, "目标不能在数据源里面".to_string()),
+            _ if self.space.is_none() => (false, "正在检查目标空间".to_string()),
+            _ if self.space.iter().flatten().any(Result::is_err) => (false, "有目标无法使用，请检查硬盘".to_string()),
+            _ if self.space.iter().flatten().any(|s| *s != Ok(0)) => {
+                (false, "目标空间不足，请清理空间或换一块盘".to_string())
+            }
             (_, Some(files)) => {
                 (true, format!("{} 个文件，写入 {} 个目标", files.len(), self.target_roots.len()))
             }
@@ -413,7 +470,7 @@ impl App {
         if self.running() || !ui.get_can_start() {
             return;
         }
-        let session = Arc::new(Session::new(source, self.target_roots.clone(), Arc::clone(&files)));
+        let session = Arc::new(Session::new(source, self.target_roots.clone(), Arc::clone(&files), self.unreadable.clone()));
         self.reset_progress(ui);
         self.rebuild_targets();
         ui.set_stage(1);
@@ -421,7 +478,6 @@ impl App {
         self.push_log(Duration::ZERO, 0, format!("开始：{} 个文件，{}", files.len(), bytes_text(session.total_bytes)));
         self.run = Some(Run {
             session: Arc::clone(&session),
-            next_unsettled: 0,
             history: vec![(Instant::now(), 0, 0)],
             speeds: Vec::new(),
         });
@@ -451,6 +507,7 @@ impl App {
         self.show_targets(&session);
         self.show_totals(ui, &session);
         self.show_speed(ui, &mut run);
+        self.show_waiting(ui, &session);
 
         match finish {
             Some(finish) => self.show_finish(ui, &session, finish),
@@ -461,34 +518,29 @@ impl App {
     fn show_files(&self, ui: &MainWindow, run: &mut Run, finished: bool) {
         let session = &run.session;
         let count = session.files.len();
-        while run.next_unsettled < count {
-            let index = run.next_unsettled;
+        for index in session.take_changed() {
             let phase = session.file_phase(index);
-            if phase == Phase::Pending {
-                break;
-            }
             if let Some(mut row) = self.file_model.row_data(index) {
                 row.phase = phase as i32;
                 let shown = if phase == Phase::Done { 1.0 } else { 0.0 };
                 (row.written, row.verified) = (shown, shown);
                 self.file_model.set_row_data(index, row);
             }
-            run.next_unsettled += 1;
             self.show_cell(session, index);
         }
 
         let active = session.active_index();
-        if finished || active != run.next_unsettled || active >= count {
+        let idle = finished || session.waiting().is_some();
+        if idle || active >= count || session.file_phase(active) != Phase::Pending {
             return;
         }
         // The file being copied: average over the targets, "writing" while any target still writes.
         let size = session.files[active].bytes;
-        let targets = session.targets.len() as f32;
+        let connected = || session.targets.iter().filter(|t| t.phase() != Phase::Offline);
+        let targets = connected().count().max(1) as f32;
         // A target that already settled this file has reset its counters, so count it as complete.
         let mean = |read: fn(&crate::core::progress::TargetProgress) -> u64| {
-            let sum: f32 = session
-                .targets
-                .iter()
+            let sum: f32 = connected()
                 .map(|t| match t.phase() {
                     Phase::Writing | Phase::Verifying => ratio(read(t), size),
                     Phase::Done | Phase::Failed => 1.0,
@@ -531,9 +583,31 @@ impl App {
         let phase = [Phase::Failed, Phase::Cancelled]
             .into_iter()
             .find(|p| phases.contains(p))
-            .unwrap_or(if settled == size { Phase::Done } else { Phase::Writing });
+            .unwrap_or(match settled {
+                0 => Phase::Pending,
+                n if n == size => Phase::Done,
+                _ => Phase::Writing,
+            });
         let fill = if phase == Phase::Writing { settled as f32 / size as f32 } else { 1.0 };
         self.cell_model.set_row_data(cell, Cell { phase: phase as i32, fill });
+    }
+
+    /// Says so when the task waits for an unplugged drive.
+    fn show_waiting(&self, ui: &MainWindow, session: &Session) {
+        match (session.waiting(), ui.get_stage()) {
+            (Some(message), 1 | 6) => {
+                ui.set_stage(6);
+                ui.set_stage_text("等待重新连接".into());
+                ui.set_hint(message.into());
+                ui.set_eta("--".into());
+            }
+            (None, 6) => {
+                ui.set_stage(1);
+                ui.set_stage_text("拷贝中".into());
+                ui.set_hint("".into());
+            }
+            _ => {}
+        }
     }
 
     fn show_targets(&self, session: &Session) {
@@ -621,6 +695,7 @@ impl App {
         let failed = ui.get_failed_count();
         let (stage, text) = match (finish.interrupted, failed) {
             (true, _) => (5, "已中断"),
+            (false, 0) if !session.unreadable.is_empty() => (4, "完成，有遗漏"),
             (false, 0) => (3, "全部校验通过"),
             (false, _) => (4, "完成，有失败"),
         };
@@ -655,6 +730,7 @@ impl App {
                     }
                     text
                 }
+                4 if failed == 0 => format!("{} 处读不了，没有拷贝，详情见任务日志", session.unreadable.len()),
                 4 => format!("{failed} 项失败，详情见任务日志"),
                 _ => "任务已中断，再次开始会跳过已拷好的文件".to_string(),
             }
@@ -721,13 +797,13 @@ fn bytes_text(bytes: u64) -> String {
     format!("{value:.digits$} {}", units[unit])
 }
 
-/// "1.27 / 2.90 GB"; the first unit is dropped when both are the same.
+/// "0.05 / 2.90 GB": both in the unit of the whole, so that it fits its column.
 fn pair_text(part: u64, whole: u64) -> String {
-    let (part, whole) = (bytes_text(part), bytes_text(whole));
-    match (part.split_once(' '), whole.split_once(' ')) {
-        (Some((value, a)), Some((_, b))) if a == b => format!("{value} / {whole}"),
-        _ => format!("{part} / {whole}"),
-    }
+    let text = bytes_text(whole);
+    let Some((value, _)) = text.split_once(' ') else { return text };
+    let digits = value.split_once('.').map_or(0, |(_, decimals)| decimals.len());
+    let shown = value.parse::<f64>().unwrap_or(0.0) * part as f64 / whole.max(1) as f64;
+    format!("{shown:.digits$} / {text}")
 }
 
 fn speed_text(bytes_per_second: f64) -> String {
@@ -749,7 +825,8 @@ mod tests {
         assert_eq!(bytes_text(48_200_000), "48.2 MB");
         assert_eq!(bytes_text(108_840_000_000), "109 GB");
         assert_eq!(pair_text(1_270_000_000, 2_900_000_000), "1.27 / 2.90 GB");
-        assert_eq!(pair_text(51_400_000, 2_900_000_000), "51.4 MB / 2.90 GB");
+        assert_eq!(pair_text(51_400_000, 2_900_000_000), "0.05 / 2.90 GB");
+        assert_eq!(pair_text(0, 0), "0 / 0 B");
         assert_eq!(percent_text(0.9999), "99.9%");
         assert_eq!(percent_text(1.0), "100.0%");
         assert_eq!(clock_text(Duration::from_secs(3725)), "01:02:05");

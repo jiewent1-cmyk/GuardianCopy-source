@@ -16,6 +16,10 @@ pub struct AuditReportInput {
     pub bytes_processed: u64,
     pub elapsed: Duration,
     pub outcomes: Vec<FileCopyOutcome>,
+    /// Source files that were never finished on every target.
+    pub unfinished_files: usize,
+    /// Places in the source that could not be read, with the reason.
+    pub unreadable: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +65,12 @@ fn build_markdown(input: &AuditReportInput) -> String {
     let _ = writeln!(&mut out, "- 目标任务数: {}", input.total_target_jobs);
     let _ = writeln!(&mut out, "- 成功: {}", input.succeeded_jobs);
     let _ = writeln!(&mut out, "- 失败: {}", input.failed_jobs);
+    if input.unfinished_files > 0 {
+        let _ = writeln!(&mut out, "- **未完成的文件: {}**", input.unfinished_files);
+    }
+    for place in &input.unreadable {
+        let _ = writeln!(&mut out, "- **读不了，没有拷贝: {place}**");
+    }
     let _ = writeln!(&mut out, "- 处理字节: {}", input.bytes_processed);
     let _ = writeln!(&mut out, "- 总耗时: {}", human_duration(input.elapsed));
     let _ = writeln!(
@@ -108,6 +118,12 @@ fn build_text(input: &AuditReportInput) -> String {
     let _ = writeln!(&mut out, "目标任务数: {}", input.total_target_jobs);
     let _ = writeln!(&mut out, "成功: {}", input.succeeded_jobs);
     let _ = writeln!(&mut out, "失败: {}", input.failed_jobs);
+    if input.unfinished_files > 0 {
+        let _ = writeln!(&mut out, "未完成的文件: {}", input.unfinished_files);
+    }
+    for place in &input.unreadable {
+        let _ = writeln!(&mut out, "读不了，没有拷贝: {place}");
+    }
     let _ = writeln!(&mut out, "处理字节: {}", input.bytes_processed);
     let _ = writeln!(&mut out, "总耗时: {}", human_duration(input.elapsed));
     let _ = writeln!(
@@ -209,7 +225,6 @@ mod tests {
             placed: Placed::Copied,
             status: FileCopyStatus::Succeeded,
             attempts: 1,
-            verification_passed: true,
             last_error: None,
         };
         let input = AuditReportInput {
@@ -222,10 +237,12 @@ mod tests {
             bytes_processed: 1024,
             elapsed: Duration::from_secs(1),
             outcomes: vec![outcome],
+            unfinished_files: 1,
+            unreadable: vec!["DCIM/locked".to_string()],
         };
 
         let paths = write_audit_report(&output_dir, &input).unwrap();
-        assert!(paths.markdown.exists());
+        assert!(std::fs::read_to_string(&paths.markdown).unwrap().contains("DCIM/locked"));
         assert!(paths.text.exists());
     }
 }

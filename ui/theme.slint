@@ -20,7 +20,7 @@ export global Theme {
             : phase == 2 ? self.verify
             : phase == 3 ? self.good
             : phase == 4 ? self.bad
-            : phase == 5 ? self.warn
+            : phase == 5 || phase == 6 ? self.warn
             : self.faint
     }
     public pure function phase-label(phase: int) -> string {
@@ -29,6 +29,7 @@ export global Theme {
             : phase == 3 ? "已校验"
             : phase == 4 ? "失败"
             : phase == 5 ? "已中断"
+            : phase == 6 ? "已断开"
             : "等待"
     }
 }

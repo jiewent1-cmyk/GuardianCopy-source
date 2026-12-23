@@ -1,33 +1,10 @@
-use std::fmt::{Display, Formatter};
+use std::fs::Metadata;
 use std::path::Path;
 
-#[derive(Debug)]
-pub enum MetadataSyncError {
-    Io(std::io::Error),
-}
-
-impl Display for MetadataSyncError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "metadata io error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for MetadataSyncError {}
-
-impl From<std::io::Error> for MetadataSyncError {
-    fn from(value: std::io::Error) -> Self {
-        Self::Io(value)
-    }
-}
-
-pub fn sync_basic_file_metadata(source: &Path, destination: &Path) -> Result<(), MetadataSyncError> {
-    let source_meta = std::fs::metadata(source)?;
-    let accessed = filetime::FileTime::from_last_access_time(&source_meta);
-    let modified = filetime::FileTime::from_last_modification_time(&source_meta);
-    filetime::set_file_times(destination, accessed, modified)?;
-    Ok(())
+pub fn sync_basic_file_metadata(source: &Metadata, destination: &Path) -> std::io::Result<()> {
+    let accessed = filetime::FileTime::from_last_access_time(source);
+    let modified = filetime::FileTime::from_last_modification_time(source);
+    filetime::set_file_times(destination, accessed, modified)
 }
 
 #[cfg(test)]
@@ -45,7 +22,7 @@ mod tests {
         let desired_time = filetime::FileTime::from_unix_time(1_700_000_000, 0);
         filetime::set_file_mtime(&source, desired_time).unwrap();
 
-        sync_basic_file_metadata(&source, &destination).unwrap();
+        sync_basic_file_metadata(&std::fs::metadata(&source).unwrap(), &destination).unwrap();
 
         let dst_meta = std::fs::metadata(&destination).unwrap();
         let dst_mtime = filetime::FileTime::from_last_modification_time(&dst_meta);

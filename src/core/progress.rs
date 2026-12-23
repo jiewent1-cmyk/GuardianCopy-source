@@ -9,6 +9,8 @@ pub enum Phase {
     Done = 3,
     Failed = 4,
     Cancelled = 5,
+    /// The target is unplugged; it goes on when it comes back.
+    Offline = 6,
 }
 
 /// Live counters for one target. The copy threads write them and the UI polls them,
@@ -66,6 +68,19 @@ impl TargetProgress {
         self.set_phase(phase);
     }
 
+    /// Drops the current file without counting it: it will be copied again later.
+    pub fn rewind(&self, phase: Phase) {
+        self.file_written.store(0, Ordering::Relaxed);
+        self.file_verified.store(0, Ordering::Relaxed);
+        self.set_phase(phase);
+    }
+
+    /// Takes back a finished file that turned out to be missing.
+    pub fn reopen(&self, file_bytes: u64) {
+        self.good.fetch_sub(file_bytes, Ordering::Relaxed);
+        self.succeeded.fetch_sub(1, Ordering::Relaxed);
+    }
+
     pub fn phase(&self) -> Phase {
         match self.phase.load(Ordering::Relaxed) {
             1 => Phase::Writing,
@@ -73,6 +88,7 @@ impl TargetProgress {
             3 => Phase::Done,
             4 => Phase::Failed,
             5 => Phase::Cancelled,
+            6 => Phase::Offline,
             _ => Phase::Pending,
         }
     }

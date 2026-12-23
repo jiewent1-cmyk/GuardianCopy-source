@@ -1,14 +1,15 @@
 //! Decides where a copy goes on the target. Files already there are never overwritten.
 
 use std::ffi::OsString;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use crate::core::metadata::sync_basic_file_metadata;
-use crate::core::pipeline::{copy_and_verify_file_cancelable, PipelineError};
+use crate::core::pipeline::{copy_and_verify, hash_file, CopyJob, PipelineError};
 use crate::core::progress::{Phase, TargetProgress};
-use crate::core::stream_engine::{hash_file_buffered_while, StreamEngineError};
 
 const PART_SUFFIX: &str = ".guardiancopy-part";
 
@@ -22,60 +23,120 @@ pub enum Placed {
     AlreadyThere(PathBuf),
 }
 
-/// Copies `source` to `wanted` through a temporary file that only gets its final name
-/// after it was read back from the disk and matched.
+/// Where a target wants the file, and where to report its progress.
+#[derive(Clone, Copy)]
+pub struct Wanted<'a> {
+    pub path: &'a Path,
+    pub progress: &'a TargetProgress,
+}
+
+enum Spot {
+    Free(PathBuf),
+    AlreadyThere(PathBuf),
+}
+
+/// Copies `source` to every target while reading it once. Each copy goes through a temporary
+/// file that only gets its final name after it was read back from the disk and matched.
+/// The results are in the order of `targets`.
 pub fn place_file(
     source: &Path,
-    wanted: &Path,
+    targets: &[Wanted],
     block_size: usize,
     channel_depth: usize,
-    cancel: &Arc<AtomicBool>,
-    progress: &Arc<TargetProgress>,
-) -> Result<Placed, PipelineError> {
-    let source_len = std::fs::metadata(source)?.len();
-    let mut source_hash: Option<String> = None;
+    cancel: &AtomicBool,
+) -> Vec<Result<Placed, PipelineError>> {
+    let meta = match std::fs::metadata(source) {
+        Ok(meta) => meta,
+        Err(err) => {
+            let err = Arc::new(err);
+            return targets.iter().map(|_| Err(PipelineError::Source(Arc::clone(&err)))).collect();
+        }
+    };
+
+    // Only needed when a target already has a file of the same name and size.
+    let source_hash: Mutex<Option<String>> = Mutex::new(None);
+    let hash_source = || {
+        let mut slot = source_hash.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(hash_file(source, block_size, cancel, |_| ()).map_err(|err| match err {
+                PipelineError::Io(err) => PipelineError::Source(Arc::new(err)),
+                other => other,
+            })?);
+        }
+        Ok(slot.clone().unwrap_or_default())
+    };
+    let spots: Vec<Result<Spot, PipelineError>> = thread::scope(|scope| {
+        let searches: Vec<_> = targets
+            .iter()
+            .map(|t| scope.spawn(|| find_spot(t, meta.len(), block_size, cancel, &hash_source)))
+            .collect();
+        searches.into_iter().map(|s| s.join().unwrap_or(Err(PipelineError::ThreadPanic))).collect()
+    });
+
+    let parts: Vec<PathBuf> = targets.iter().map(|t| part_path(t.path)).collect();
+    let jobs: Vec<CopyJob> = spots
+        .iter()
+        .zip(targets.iter().zip(&parts))
+        .filter(|(spot, _)| matches!(spot, Ok(Spot::Free(_))))
+        .map(|(_, (target, part))| CopyJob { destination: part, progress: target.progress })
+        .collect();
+    let mut copies = if jobs.is_empty() {
+        Vec::new()
+    } else {
+        copy_and_verify(source, meta.len(), &jobs, block_size, channel_depth, cancel)
+    }
+    .into_iter();
+
+    spots
+        .into_iter()
+        .zip(targets.iter().zip(&parts))
+        .map(|(spot, (target, part))| {
+            let spot = match spot? {
+                Spot::AlreadyThere(path) => return Ok(Placed::AlreadyThere(path)),
+                Spot::Free(path) => path,
+            };
+            let copy = copies.next().unwrap_or(Err(PipelineError::ThreadPanic));
+            if let Err(err) = copy.and_then(|()| finish(&meta, part, &spot)) {
+                let _ = std::fs::remove_file(part);
+                return Err(err);
+            }
+            Ok(if spot == target.path { Placed::Copied } else { Placed::Renamed(spot) })
+        })
+        .collect()
+}
+
+/// Finds a free name on one target, or the copy that is already there.
+fn find_spot(
+    target: &Wanted,
+    source_len: u64,
+    block_size: usize,
+    cancel: &AtomicBool,
+    hash_source: &dyn Fn() -> Result<String, PipelineError>,
+) -> Result<Spot, PipelineError> {
+    if let Some(folder) = target.path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
     let mut number = 1;
-    let mut candidate = wanted.to_path_buf();
+    let mut candidate = target.path.to_path_buf();
     while exists(&candidate) {
         let meta = std::fs::metadata(&candidate).ok();
         if meta.is_some_and(|m| m.is_file() && m.len() == source_len) {
-            progress.set_phase(Phase::Verifying);
-            if source_hash.is_none() {
-                source_hash = Some(hash(source, block_size, cancel)?);
-            }
-            if source_hash.as_deref() == Some(&hash(&candidate, block_size, cancel)?) {
-                return Ok(Placed::AlreadyThere(candidate));
+            target.progress.set_phase(Phase::Verifying);
+            if hash_source()? == hash_file(&candidate, block_size, cancel, |_| ())? {
+                return Ok(Spot::AlreadyThere(candidate));
             }
         }
         number += 1;
-        candidate = numbered(wanted, number);
+        candidate = numbered(target.path, number);
     }
-
-    let part = part_path(wanted);
     // Left over from a crash or a pulled cable.
-    remove_if_there(&part)?;
-    let result = copy_and_verify_file_cancelable(
-        source,
-        &part,
-        block_size,
-        channel_depth,
-        Arc::clone(cancel),
-        Arc::clone(progress),
-    )
-    .and_then(|done| {
-        if !done.verification.hash_matched {
-            return Err(PipelineError::HashMismatch);
-        }
-        sync_basic_file_metadata(source, &part)
-            .map_err(|err| PipelineError::Io(std::io::Error::other(err.to_string())))?;
-        rename_without_replacing(&part, &candidate)?;
-        Ok(())
-    });
-    if let Err(err) = result {
-        let _ = std::fs::remove_file(&part);
-        return Err(err);
-    }
-    Ok(if number == 1 { Placed::Copied } else { Placed::Renamed(candidate) })
+    remove_if_there(&part_path(target.path))?;
+    Ok(Spot::Free(candidate))
+}
+
+fn finish(source: &Metadata, part: &Path, spot: &Path) -> Result<(), PipelineError> {
+    sync_basic_file_metadata(source, part)?;
+    Ok(rename_without_replacing(part, spot)?)
 }
 
 fn exists(path: &Path) -> bool {
@@ -122,18 +183,6 @@ fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-fn hash(path: &Path, block_size: usize, cancel: &AtomicBool) -> Result<String, PipelineError> {
-    hash_file_buffered_while(path, block_size, |_| !cancel.load(Ordering::Relaxed))
-        .map(|result| result.blake3_hex)
-        .map_err(|err| match err {
-            StreamEngineError::InvalidBlockSize { provided } => {
-                PipelineError::InvalidBlockSize { provided }
-            }
-            StreamEngineError::Io(err) => PipelineError::Io(err),
-            StreamEngineError::Stopped => PipelineError::Cancelled,
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,8 +197,8 @@ mod tests {
     }
 
     fn place(source: &Path, wanted: &Path, cancel: bool) -> Result<Placed, PipelineError> {
-        let cancel = Arc::new(AtomicBool::new(cancel));
-        place_file(source, wanted, MIN_BLOCK_SIZE, 2, &cancel, &Arc::default())
+        let target = Wanted { path: wanted, progress: &TargetProgress::default() };
+        place_file(source, &[target], MIN_BLOCK_SIZE, 2, &AtomicBool::new(cancel)).remove(0)
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -174,6 +223,28 @@ mod tests {
         // Copying again finds the renamed copy instead of piling up more.
         assert_eq!(place(&source, &wanted, false).unwrap(), Placed::AlreadyThere(second));
         assert_eq!(names(wanted.parent().unwrap()), ["a.NEF", "a_2.NEF"]);
+    }
+
+    #[test]
+    fn targets_in_different_states_are_served_by_one_call() {
+        let (source, fresh) = setup("mixed");
+        fs::write(&source, b"new!").unwrap();
+        let taken = fresh.with_file_name("taken/a.NEF");
+        let present = fresh.with_file_name("present/a.NEF");
+        for (path, content) in [(&taken, b"old!"), (&present, b"new!")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let progress = TargetProgress::default();
+        let targets = [&present, &taken, &fresh].map(|path| Wanted { path, progress: &progress });
+        let placed: Vec<Placed> = place_file(&source, &targets, MIN_BLOCK_SIZE, 2, &AtomicBool::new(false))
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let second = taken.with_file_name("a_2.NEF");
+        assert_eq!(placed, [Placed::AlreadyThere(present), Placed::Renamed(second.clone()), Placed::Copied]);
+        assert_eq!(fs::read(second).unwrap(), b"new!");
+        assert_eq!(fs::read(fresh).unwrap(), b"new!");
     }
 
     #[test]

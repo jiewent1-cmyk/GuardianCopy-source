@@ -87,11 +87,11 @@ export component MainWindow inherits Window {
     callback cancel-copy();
     callback open-report();
 
-    property <bool> busy: root.stage == 1 || root.stage == 2;
+    property <bool> busy: root.stage == 1 || root.stage == 2 || root.stage == 6;
     property <color> stage-tone: root.stage == 1 ? Theme.write
         : root.stage == 3 ? Theme.good
         : root.stage == 4 ? Theme.bad
-        : root.stage == 2 || root.stage == 5 ? Theme.warn
+        : root.stage == 2 || root.stage == 5 || root.stage == 6 ? Theme.warn
         : Theme.dim;
 
     VerticalLayout {
@@ -486,7 +486,7 @@ export component MainWindow inherits Window {
                         height: 42px;
                         text: root.stage == 2 ? "正在停止…" : "中断拷贝";
                         tone: Theme.bad;
-                        enabled: root.stage == 1;
+                        enabled: root.stage == 1 || root.stage == 6;
                         clicked => { root.cancel-copy(); }
                     }
                 }

@@ -1,17 +1,18 @@
 //! Runs one copy task on worker threads. The UI only polls the shared state here.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::core::awake::StayAwake;
 use crate::core::placement::Placed;
 use crate::core::progress::{Phase, TargetProgress};
 use crate::core::report::{write_audit_report, AuditReportInput};
-use crate::core::resilient::{
-    execute_multi_target_copy_with_retry_cancelable, FileCopyOutcome, FileCopyStatus, RetryConfig,
-};
+use crate::core::resilient::{copy_with_retry, Attempt, FileCopyOutcome, FileCopyStatus, RetryConfig, Target};
+use crate::core::volumes::Mount;
 
 /// Folders the system keeps on every volume. They are not user data and macOS denies access to them.
 const SYSTEM_DIRS: [&str; 5] = [
@@ -21,12 +22,24 @@ const SYSTEM_DIRS: [&str; 5] = [
     ".TemporaryItems",
     ".DocumentRevisions-V100",
 ];
+/// How often an unplugged volume is looked for.
+const RECONNECT_POLL: Duration = Duration::from_millis(500);
 const REPORT_DIR: &str = ".guardiancopy-reports";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
     pub relative: PathBuf,
     pub bytes: u64,
+}
+
+/// What a scan found.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub files: Vec<SourceFile>,
+    /// Folders or files that could not be read, with the reason.
+    pub unreadable: Vec<String>,
+    /// How many `._name` companions of macOS were left out.
+    pub companions: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +69,17 @@ pub struct Session {
     pub source_root: PathBuf,
     pub target_roots: Vec<PathBuf>,
     pub files: Arc<Vec<SourceFile>>,
+    pub unreadable: Vec<String>,
     pub total_bytes: u64,
     pub targets: Vec<Arc<TargetProgress>>,
     pub started: Instant,
+    source_mount: Option<Mount>,
+    target_mounts: Vec<Option<Mount>>,
     file_phases: Vec<AtomicU8>,
+    /// Files whose phase changed since the UI last looked.
+    changed: Mutex<Vec<usize>>,
+    /// What the task is waiting for, while an unplugged volume keeps it from going on.
+    waiting: Mutex<Option<String>>,
     active: AtomicUsize,
     cancel: Arc<AtomicBool>,
     events: Mutex<Vec<Event>>,
@@ -67,8 +87,18 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(source_root: PathBuf, target_roots: Vec<PathBuf>, files: Arc<Vec<SourceFile>>) -> Self {
+    pub fn new(
+        source_root: PathBuf,
+        target_roots: Vec<PathBuf>,
+        files: Arc<Vec<SourceFile>>,
+        unreadable: Vec<String>,
+    ) -> Self {
         Self {
+            unreadable,
+            source_mount: Mount::of(&source_root),
+            target_mounts: target_roots.iter().map(|root| Mount::of(root)).collect(),
+            changed: Mutex::default(),
+            waiting: Mutex::default(),
             total_bytes: files.iter().map(|f| f.bytes).sum(),
             targets: target_roots.iter().map(|_| Arc::default()).collect(),
             file_phases: files.iter().map(|_| AtomicU8::new(0)).collect(),
@@ -114,90 +144,232 @@ impl Session {
         self.events.lock().unwrap().push(Event { level, text, at });
     }
 
-    pub fn run(&self) {
-        let config = RetryConfig::default();
-        let mut outcomes: Vec<FileCopyOutcome> = Vec::new();
-        let mut bytes_processed = 0_u64;
+    pub fn take_changed(&self) -> Vec<usize> {
+        std::mem::take(&mut self.changed.lock().unwrap())
+    }
 
-        for (index, file) in self.files.iter().enumerate() {
-            if self.cancel.load(Ordering::Relaxed) {
+    pub fn waiting(&self) -> Option<String> {
+        self.waiting.lock().unwrap().clone()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn set_file_phase(&self, index: usize, phase: Phase) {
+        self.file_phases[index].store(phase as u8, Ordering::Relaxed);
+        self.changed.lock().unwrap().push(index);
+    }
+
+    fn target_name(&self, target: usize) -> String {
+        name_of(&self.target_roots[target])
+    }
+
+    pub fn run(&self) {
+        let awake = StayAwake::new();
+        if !awake.is_active() {
+            self.log(Level::Note, "没能阻止 Mac 自动睡眠，拷贝期间请保持唤醒".to_string());
+        }
+        for place in &self.unreadable {
+            self.log(Level::Bad, format!("读不了，没有拷贝：{place}"));
+        }
+
+        let mut work = Work {
+            results: vec![Vec::new(); self.files.len()],
+            offline: vec![false; self.target_roots.len()],
+        };
+        let mut todo: Vec<(usize, Vec<usize>)> =
+            (0..self.files.len()).map(|file| (file, (0..self.target_roots.len()).collect())).collect();
+        loop {
+            todo = self.copy_files(todo, &mut work);
+            if self.cancelled() {
                 break;
             }
-            self.active.store(index, Ordering::Relaxed);
-            let source = self.source_root.join(&file.relative);
-            let mut batch = Vec::with_capacity(self.targets.len());
-            let mut destinations = Vec::new();
-            let mut live = Vec::new();
+            // An unplugged target may have lost the names of its last files, so a target only
+            // counts as finished when it is still there after this.
+            self.flush_directories(&work);
+            todo.extend(self.check_targets(&mut work));
+            let lost: Vec<String> =
+                (0..work.offline.len()).filter(|t| work.offline[*t]).map(|t| self.target_name(t)).collect();
+            if todo.is_empty() && lost.is_empty() {
+                break;
+            }
+            if lost.is_empty() {
+                continue;
+            }
+            // Everything the other targets need is done. Nothing to do until a drive comes back.
+            let message = format!("{} 已断开，重新接上后自动继续", lost.join("、"));
+            self.wait_while(message, || {
+                !(0..work.offline.len()).any(|t| work.offline[t] && online(&self.target_mounts[t]))
+            });
+            todo.extend(self.check_targets(&mut work));
+        }
+        drop(awake);
+        self.conclude(work);
+    }
 
-            for (root, progress) in self.target_roots.iter().zip(&self.targets) {
-                let destination = root.join(&file.relative);
-                let parent = destination.parent().unwrap_or(root);
-                match fs::create_dir_all(parent) {
-                    Ok(()) => {
-                        destinations.push(destination);
-                        live.push(Arc::clone(progress));
+    /// Copies the listed files to the listed targets. Returns what an unplugged target still misses.
+    fn copy_files(&self, todo: Vec<(usize, Vec<usize>)>, work: &mut Work) -> Vec<(usize, Vec<usize>)> {
+        let config = RetryConfig::default();
+        let mut missed = Vec::new();
+        for (index, mut open) in todo {
+            let file = &self.files[index];
+            let source = self.source_root.join(&file.relative);
+            let mut later = Vec::new();
+            while !open.is_empty() && !self.cancelled() {
+                if !online(&self.source_mount) {
+                    let name = name_of(&self.source_root);
+                    self.log(Level::Bad, format!("{name} 已断开，任务暂停"));
+                    self.wait_while(format!("{name} 已断开，重新接上后自动继续"), || !online(&self.source_mount));
+                    if !self.cancelled() {
+                        self.log(Level::Note, format!("{name} 已重新接上，继续拷贝"));
                     }
-                    Err(err) => {
-                        progress.settle(Phase::Failed, file.bytes);
-                        batch.push(FileCopyOutcome {
-                            source: source.clone(),
-                            destination: destination.clone(),
-                            placed: Placed::Copied,
-                            status: FileCopyStatus::FailedAndSkipped,
-                            attempts: 1,
-                            verification_passed: false,
-                            last_error: Some(format!("创建目标目录失败（{err}）: {}", parent.display())),
-                        });
+                    continue;
+                }
+                missed.extend(self.check_targets(work));
+                let (ready, unplugged): (Vec<usize>, Vec<usize>) = open.iter().partition(|t| !work.offline[**t]);
+                later.extend(unplugged);
+                if ready.is_empty() {
+                    break;
+                }
+                self.active.store(index, Ordering::Relaxed);
+                let targets: Vec<Target> = ready
+                    .iter()
+                    .map(|t| Target {
+                        destination: self.target_roots[*t].join(&file.relative),
+                        progress: &self.targets[*t],
+                        mount: self.target_mounts[*t].as_ref(),
+                    })
+                    .collect();
+                let attempts =
+                    copy_with_retry(&source, self.source_mount.as_ref(), file.bytes, &targets, &config, &self.cancel);
+                open.clear();
+                for (target, attempt) in ready.into_iter().zip(attempts) {
+                    match attempt {
+                        Attempt::Settled(outcome) => work.results[index].push((target, outcome)),
+                        Attempt::SourceLost => open.push(target),
+                        // Marked here, because it may be back before the next check looks.
+                        Attempt::TargetLost => {
+                            self.mark_offline(target, work);
+                            later.push(target);
+                        }
                     }
                 }
             }
-            batch.extend(
-                execute_multi_target_copy_with_retry_cancelable(
-                    &source,
-                    file.bytes,
-                    &destinations,
-                    &config,
-                    Some(Arc::clone(&self.cancel)),
-                    &live,
-                )
-                .files,
-            );
-
-            let any = |status| batch.iter().any(|o| o.status == status);
-            let phase = if any(FileCopyStatus::FailedAndSkipped) {
-                Phase::Failed
-            } else if any(FileCopyStatus::Cancelled) {
-                Phase::Cancelled
+            later.extend(open);
+            let results = &work.results[index];
+            let any = |status| results.iter().any(|(_, o)| o.status == status);
+            if results.len() == self.target_roots.len() && !any(FileCopyStatus::Cancelled) {
+                let failed = any(FileCopyStatus::FailedAndSkipped);
+                self.finish_file(index, if failed { Phase::Failed } else { Phase::Done }, work);
+            } else if self.cancelled() {
+                if !results.is_empty() {
+                    self.finish_file(index, Phase::Cancelled, work);
+                }
+                break;
             } else {
-                Phase::Done
-            };
-            self.file_phases[index].store(phase as u8, Ordering::Relaxed);
-            self.log_outcomes(file, phase, &batch);
-            if phase != Phase::Cancelled {
-                bytes_processed += file.bytes;
+                // Shown as waiting again.
+                self.set_file_phase(index, Phase::Pending);
             }
-            outcomes.extend(batch);
+            if !later.is_empty() {
+                missed.push((index, later));
+            }
         }
+        missed
+    }
 
+    fn finish_file(&self, index: usize, phase: Phase, work: &Work) {
+        self.set_file_phase(index, phase);
+        self.log_outcomes(&self.files[index], phase, &work.results[index]);
+    }
+
+    /// Notices targets that were unplugged or came back. A drive that lost power may have
+    /// forgotten the names of the last files, so those are returned to be copied again.
+    fn check_targets(&self, work: &mut Work) -> Vec<(usize, Vec<usize>)> {
+        let mut again = Vec::new();
+        for target in 0..self.target_roots.len() {
+            let is_online = online(&self.target_mounts[target]);
+            if is_online != work.offline[target] {
+                continue;
+            }
+            if !is_online {
+                self.mark_offline(target, work);
+                continue;
+            }
+            work.offline[target] = false;
+            let name = self.target_name(target);
+            let known = again.len();
+            self.targets[target].rewind(Phase::Pending);
+            self.log(Level::Note, format!("{name} 已重新接上，继续拷贝"));
+            for (index, results) in work.results.iter_mut().enumerate() {
+                let bytes = self.files[index].bytes;
+                let before = results.len();
+                results.retain(|(t, outcome)| {
+                    let there = || fs::metadata(&outcome.destination).is_ok_and(|m| m.len() == bytes);
+                    *t != target || outcome.status != FileCopyStatus::Succeeded || there()
+                });
+                if results.len() < before {
+                    self.targets[target].reopen(bytes);
+                    self.set_file_phase(index, Phase::Pending);
+                    again.push((index, vec![target]));
+                }
+            }
+            let lost = again.len() - known;
+            if lost > 0 {
+                self.log(Level::Note, format!("{name}：断开时丢了 {lost} 个文件，会重新拷贝"));
+            }
+        }
+        again
+    }
+
+    fn mark_offline(&self, target: usize, work: &mut Work) {
+        work.offline[target] = true;
+        self.targets[target].rewind(Phase::Offline);
+        self.log(Level::Bad, format!("{} 已断开，接回后会补拷剩下的文件", self.target_name(target)));
+    }
+
+    fn wait_while(&self, message: String, blocked: impl Fn() -> bool) {
+        *self.waiting.lock().unwrap() = Some(message);
+        while blocked() && !self.cancelled() {
+            std::thread::sleep(RECONNECT_POLL);
+        }
+        *self.waiting.lock().unwrap() = None;
+    }
+
+    fn conclude(&self, work: Work) {
+        // Nobody could check the last files of a target that never came back.
+        let unconfirmed = work.offline.contains(&true);
         let elapsed = self.started.elapsed();
+        let unfinished_files =
+            (0..self.files.len()).filter(|i| !matches!(self.file_phase(*i), Phase::Done | Phase::Failed)).count();
+        let bytes_processed = (0..self.files.len())
+            .filter(|i| matches!(self.file_phase(*i), Phase::Done | Phase::Failed))
+            .map(|i| self.files[i].bytes)
+            .sum();
+        let outcomes: Vec<FileCopyOutcome> = work.results.into_iter().flatten().map(|(_, o)| o).collect();
         let count = |status| outcomes.iter().filter(|o| o.status == status).count();
         let already_there = outcomes.iter().filter(|o| matches!(o.placed, Placed::AlreadyThere(_))).count();
         let renamed = outcomes.iter().filter(|o| matches!(o.placed, Placed::Renamed(_))).count();
-        self.flush_directories(&outcomes);
         let input = AuditReportInput {
-                source_root: self.source_root.clone(),
-                target_roots: self.target_roots.clone(),
-                total_source_files: self.files.len(),
-                total_target_jobs: outcomes.len(),
-                succeeded_jobs: count(FileCopyStatus::Succeeded),
-                failed_jobs: outcomes.len() - count(FileCopyStatus::Succeeded),
-                bytes_processed,
-                elapsed,
-                outcomes,
+            source_root: self.source_root.clone(),
+            target_roots: self.target_roots.clone(),
+            total_source_files: self.files.len(),
+            total_target_jobs: self.files.len() * self.target_roots.len(),
+            succeeded_jobs: count(FileCopyStatus::Succeeded),
+            failed_jobs: count(FileCopyStatus::FailedAndSkipped),
+            bytes_processed,
+            elapsed,
+            outcomes,
+            unfinished_files,
+            unreadable: self.unreadable.clone(),
         };
         // Every target gets the report. The source card is never written to.
         let mut report = Err("没有可用的目标".to_string());
-        for root in &self.target_roots {
+        for (root, mount) in self.target_roots.iter().zip(&self.target_mounts) {
+            if !online(mount) {
+                self.log(Level::Bad, format!("{} 已断开，报告没有存到这块盘", name_of(root)));
+                continue;
+            }
             match write_audit_report(&root.join(REPORT_DIR), &input) {
                 Ok(paths) if report.is_err() => report = Ok(paths.markdown),
                 Ok(_) => {}
@@ -209,10 +381,9 @@ impl Session {
                 }
             }
         }
-        let settled = |i| matches!(self.file_phase(i), Phase::Done | Phase::Failed);
         *self.finish.lock().unwrap() = Some(Finish {
             // Cancelling after the last file has nothing left to interrupt.
-            interrupted: !(0..self.files.len()).all(settled),
+            interrupted: unfinished_files > 0 || unconfirmed,
             elapsed,
             already_there,
             renamed,
@@ -221,11 +392,13 @@ impl Session {
     }
 
     /// The files are on the disk already; this does the same for their final names.
-    fn flush_directories(&self, outcomes: &[FileCopyOutcome]) {
-        let directories: std::collections::BTreeSet<&Path> = outcomes
+    fn flush_directories(&self, work: &Work) {
+        let directories: std::collections::BTreeSet<&Path> = work
+            .results
             .iter()
-            .filter(|o| o.status == FileCopyStatus::Succeeded)
-            .filter_map(|o| o.destination.parent())
+            .flatten()
+            .filter(|(target, o)| o.status == FileCopyStatus::Succeeded && !work.offline[*target])
+            .filter_map(|(_, o)| o.destination.parent())
             .collect();
         for directory in directories {
             let result = fs::File::open(directory).and_then(|d| crate::core::uncached::flush_to_disk(&d));
@@ -235,14 +408,14 @@ impl Session {
         }
     }
 
-    fn log_outcomes(&self, file: &SourceFile, phase: Phase, batch: &[FileCopyOutcome]) {
+    fn log_outcomes(&self, file: &SourceFile, phase: Phase, batch: &[(usize, FileCopyOutcome)]) {
         let name = file.relative.display();
         if phase == Phase::Done {
-            let retries: u32 = batch.iter().map(|o| o.attempts - 1).sum();
+            let retries: u32 = batch.iter().map(|(_, o)| o.attempts - 1).sum();
             let suffix = if retries > 0 { format!("（重试 {retries} 次）") } else { String::new() };
             self.log(Level::Good, format!("{name}{suffix}"));
         }
-        for outcome in batch {
+        for (_, outcome) in batch {
             let file_name = outcome.destination.file_name().unwrap_or_default().to_string_lossy();
             match &outcome.placed {
                 Placed::Copied => {}
@@ -250,9 +423,9 @@ impl Session {
                 Placed::AlreadyThere(_) => self.log(Level::Note, format!("{file_name}：目标已有相同内容，未重复写入")),
             }
         }
-        for outcome in batch.iter().filter(|o| o.status == FileCopyStatus::FailedAndSkipped) {
+        for (target, outcome) in batch.iter().filter(|(_, o)| o.status == FileCopyStatus::FailedAndSkipped) {
             let error = outcome.last_error.as_deref().unwrap_or("未知错误");
-            self.log(Level::Bad, format!("{}：{error}", file.relative.file_name().unwrap_or_default().to_string_lossy()));
+            self.log(Level::Bad, format!("{} → {}：{error}", name_of(&file.relative), self.target_name(*target)));
         }
         if phase == Phase::Cancelled {
             self.log(Level::Bad, format!("{name}：已中断，未完成的目标里不留残缺文件"));
@@ -260,41 +433,90 @@ impl Session {
     }
 }
 
+/// Results so far, by file: `(target, outcome)`.
+struct Work {
+    results: Vec<Vec<(usize, FileCopyOutcome)>>,
+    offline: Vec<bool>,
+}
+
+fn online(mount: &Option<Mount>) -> bool {
+    mount.as_ref().is_none_or(Mount::is_online)
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
 /// Lists every file under `root`. `keep_going` gets the running file count and size;
-/// returning `false` abandons the scan.
-pub fn scan(
-    root: &Path,
-    mut keep_going: impl FnMut(usize, u64) -> bool,
-) -> std::io::Result<Option<Vec<SourceFile>>> {
-    let mut files = Vec::new();
+/// returning `false` abandons the scan. Only an unreadable `root` is an error: anything else
+/// that cannot be read is listed, so that the rest can still be copied.
+pub fn scan(root: &Path, mut keep_going: impl FnMut(usize, u64) -> bool) -> std::io::Result<Option<Scan>> {
+    let mut found = Scan::default();
     let mut bytes = 0_u64;
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(current) = stack.pop() {
-        if !keep_going(files.len(), bytes) {
+        if !keep_going(found.files.len(), bytes) {
             return Ok(None);
         }
-        for entry in fs::read_dir(&current)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            let path = entry.path();
-            if file_type.is_dir() {
-                let name = entry.file_name();
-                let system = SYSTEM_DIRS.iter().any(|d| name == *d);
-                if !(current == root && (system || name == REPORT_DIR)) {
-                    stack.push(path);
+        let relative = |path: &Path| path.strip_prefix(root).unwrap_or(path).to_path_buf();
+        let entries = match fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(err) if current == root => return Err(err),
+            Err(err) => {
+                found.unreadable.push(format!("{}（{err}）", relative(&current).display()));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    // The listing broke off, so nobody knows what else is in there.
+                    found.unreadable.push(format!("{} 的部分内容（{err}）", relative(&current).display()));
+                    break;
                 }
-            } else if file_type.is_file() {
-                let size = entry.metadata()?.len();
-                bytes += size;
-                let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-                files.push(SourceFile { relative, bytes: size });
+            };
+            let path = entry.path();
+            let details = entry.file_type().and_then(|kind| Ok((kind, if kind.is_file() { entry.metadata()?.len() } else { 0 })));
+            match details {
+                Err(err) => found.unreadable.push(format!("{}（{err}）", relative(&path).display())),
+                Ok((kind, _)) if kind.is_dir() => {
+                    let name = entry.file_name();
+                    let system = SYSTEM_DIRS.iter().any(|d| name == *d);
+                    if !(current == root && (system || name == REPORT_DIR)) {
+                        stack.push(path);
+                    }
+                }
+                Ok((kind, size)) if kind.is_file() => {
+                    bytes += size;
+                    found.files.push(SourceFile { relative: relative(&path), bytes: size });
+                }
+                Ok(_) => {}
             }
         }
     }
 
-    files.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(Some(files))
+    found.files.sort_by(|a, b| a.relative.cmp(&b.relative));
+    let companions: Vec<bool> = found.files.iter().map(|f| is_companion(root, f, &found.files)).collect();
+    let mut left_out = companions.iter();
+    found.files.retain(|_| !left_out.next().unwrap_or(&false));
+    found.companions = companions.len() - found.files.len();
+    Ok(Some(found))
+}
+
+/// On drives without extended attributes macOS keeps them in a `._name` file next to `name`.
+/// It writes the same files on the target by itself, so copying them only causes clashes.
+fn is_companion(root: &Path, file: &SourceFile, sorted: &[SourceFile]) -> bool {
+    const APPLE_DOUBLE: [u8; 4] = [0, 5, 0x16, 7];
+    let Some(owner) = file.relative.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("._")) else {
+        return false;
+    };
+    let owner = file.relative.with_file_name(owner);
+    let mut magic = [0; 4];
+    sorted.binary_search_by(|f| f.relative.cmp(&owner)).is_ok()
+        && fs::File::open(root.join(&file.relative)).and_then(|mut f| f.read_exact(&mut magic)).is_ok()
+        && magic == APPLE_DOUBLE
 }
 
 /// Copying a folder onto itself would truncate the originals, and a target inside the source
@@ -316,7 +538,7 @@ mod tests {
     }
 
     fn scan_all(root: &Path) -> Arc<Vec<SourceFile>> {
-        Arc::new(scan(root, |_, _| true).unwrap().unwrap())
+        Arc::new(scan(root, |_, _| true).unwrap().unwrap().files)
     }
 
     #[test]
@@ -329,7 +551,7 @@ mod tests {
         fs::write(source.join("2.JPG"), b"jpg").unwrap();
         fs::write(source.join(".Trashes/old"), b"x").unwrap();
 
-        let session = Session::new(source.clone(), vec![a.clone(), b.clone()], scan_all(&source));
+        let session = Session::new(source.clone(), vec![a.clone(), b.clone()], scan_all(&source), Vec::new());
         assert_eq!(session.files.len(), 2);
         session.run();
 
@@ -343,7 +565,7 @@ mod tests {
         assert!(!session.finish().unwrap().interrupted);
         assert!(!source.join(REPORT_DIR).exists());
 
-        let again = Session::new(source.clone(), vec![a, b], scan_all(&source));
+        let again = Session::new(source.clone(), vec![a, b], scan_all(&source), Vec::new());
         again.run();
         assert_eq!(again.finish().unwrap().already_there, 4);
     }
@@ -353,7 +575,7 @@ mod tests {
         let source = temp_dir("cancel_src");
         let target = temp_dir("cancel_dst");
         fs::write(source.join("1.NEF"), b"data").unwrap();
-        let session = Session::new(source.clone(), vec![target.clone()], scan_all(&source));
+        let session = Session::new(source.clone(), vec![target.clone()], scan_all(&source), Vec::new());
         session.cancel();
         session.run();
         assert!(session.finish().unwrap().interrupted);
@@ -369,5 +591,108 @@ mod tests {
         assert!(target_inside_source(&root, &inner));
         assert!(!target_inside_source(&inner, &root));
         assert!(!target_inside_source(&inner, &temp_dir("overlap_other")));
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_reported_and_the_rest_is_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("unreadable");
+        fs::create_dir_all(root.join("locked")).unwrap();
+        fs::write(root.join("1.NEF"), b"x").unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0)).unwrap();
+        let found = scan(&root, |_, _| true).unwrap().unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(found.files.len(), 1);
+        assert_eq!(found.unreadable.len(), 1);
+        assert!(found.unreadable[0].starts_with("locked"));
+    }
+
+    #[test]
+    fn only_real_companion_files_are_left_out() {
+        let root = temp_dir("companions");
+        for (name, content) in [
+            ("1.NEF", &b"photo"[..]),
+            ("._1.NEF", &[0, 5, 0x16, 7, 0, 2]),
+            ("2.NEF", b"photo"),
+            ("._2.NEF", b"not one"),
+            ("._3.NEF", &[0, 5, 0x16, 7, 0, 2]),
+        ] {
+            fs::write(root.join(name), content).unwrap();
+        }
+        let found = scan(&root, |_, _| true).unwrap().unwrap();
+        let names: Vec<_> = found.files.iter().map(|f| f.relative.to_str().unwrap()).collect();
+        assert_eq!(names, ["._2.NEF", "._3.NEF", "1.NEF", "2.NEF"]);
+        assert_eq!(found.companions, 1);
+    }
+
+    fn hdiutil(args: &[&str]) {
+        let done = std::process::Command::new("hdiutil").args(args).output().unwrap();
+        assert!(done.status.success(), "{args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    }
+
+    /// Pulls real (disk image) volumes out during a copy. Needs macOS and about 1 GB of disk space:
+    /// `cargo test --release -- --ignored`
+    #[test]
+    #[ignore]
+    fn goes_on_after_the_target_and_then_the_card_were_unplugged() {
+        let work = temp_dir("unplug");
+        let volume = |name: &str| PathBuf::from("/Volumes").join(format!("GC{name}{}", std::process::id()));
+        let image = |name: &str| work.join(format!("{name}.dmg")).display().to_string();
+        let attach = |name: &str| hdiutil(&["attach", "-nobrowse", &image(name)]);
+        let detach = |name: &str| hdiutil(&["detach", "-force", volume(name).to_str().unwrap()]);
+        for name in ["CARD", "DISK"] {
+            let label = volume(name).file_name().unwrap().to_string_lossy().into_owned();
+            hdiutil(&["create", "-size", "400m", "-fs", "ExFAT", "-volname", &label, &image(name)]);
+            attach(name);
+        }
+        let (card, disk, local) = (volume("CARD"), volume("DISK"), temp_dir("unplug_local"));
+        fs::create_dir_all(card.join("DCIM")).unwrap();
+        for i in 0..60_u32 {
+            let content: Vec<u8> = (0..4_000_000_u32).map(|n| (n.wrapping_mul(i + 7) >> 5) as u8).collect();
+            fs::write(card.join(format!("DCIM/{i:03}.NEF")), content).unwrap();
+        }
+        let files = scan_all(&card);
+        let session = Session::new(card.clone(), vec![disk.clone(), local.clone()], files, Vec::new());
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                if started.elapsed() > Duration::from_secs(20) {
+                    session.cancel();
+                    let events: Vec<String> = session.take_events().into_iter().map(|e| e.text).collect();
+                    let phases: Vec<_> = session.targets.iter().map(|t| (t.phase(), t.succeeded())).collect();
+                    panic!("timed out: {what}; {phases:?}; {:?}; {events:#?}", session.waiting());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| session.run());
+            until("first files", &|| session.targets[0].succeeded() >= 5);
+            detach("DISK");
+            until("the other target goes on", &|| session.targets[1].succeeded() >= 25);
+            assert_eq!(session.targets[0].phase(), Phase::Offline);
+            detach("CARD");
+            until("waiting for the card", &|| session.waiting().is_some());
+            attach("CARD");
+            until("the other target is complete", &|| session.targets[1].succeeded() == 60);
+            until("waiting for the target", &|| session.waiting().is_some());
+            assert!(session.finish().is_none());
+            attach("DISK");
+        });
+        let finish = session.finish().unwrap();
+        assert!(!finish.interrupted);
+        for (root, progress) in [&disk, &local].into_iter().zip(&session.targets) {
+            assert_eq!((progress.succeeded(), progress.failed()), (60, 0));
+            assert_eq!(progress.verified_overall(), session.total_bytes);
+            assert_eq!(scan_all(root).len(), 60);
+            for file in session.files.iter() {
+                assert!(fs::read(card.join(&file.relative)).unwrap() == fs::read(root.join(&file.relative)).unwrap());
+            }
+        }
+        assert!((0..60).all(|i| session.file_phase(i) == Phase::Done));
+        detach("CARD");
+        detach("DISK");
+        fs::remove_dir_all(work).unwrap();
+        fs::remove_dir_all(local).unwrap();
     }
 }
