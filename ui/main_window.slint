@@ -1,240 +1,494 @@
-import { VerticalBox, HorizontalBox, Button, LineEdit } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Btn, Panel, Caption, Bar, Stat, Rings } from "widgets.slint";
+
+export struct VolumeItem { name: string, path: string, detail: string, used: float, is-card: bool }
+export struct TargetItem {
+    name: string, path: string, space: string, used: float, warning: string,
+    written: float, verified: float, failed-ratio: float, phase: int, succeeded: int, failed: int,
+}
+export struct FileRow {
+    name: string, folder: string, size: string, kind: string,
+    phase: int, written: float, verified: float,
+}
+export struct KindItem { name: string, detail: string, ratio: float }
+export struct LogRow { time: string, text: string, level: int }
+export struct Cell { phase: int, fill: float }
+export struct Sample { written: float, verified: float }
+
+component Legend inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> tone;
+    spacing: 5px;
+    horizontal-stretch: 0;
+    VerticalLayout {
+        alignment: center;
+        Rectangle { width: 8px; height: 8px; border-radius: 2px; background: root.tone; }
+    }
+    Text { text: root.text; font-size: 11px; color: Theme.dim; vertical-alignment: center; }
+}
 
 export component MainWindow inherits Window {
     title: "GuardianCopy - 卫士拷贝";
-    width: 980px;
-    height: 700px;
-    background: #f3f6fb;
+    preferred-width: 1360px;
+    preferred-height: 860px;
+    min-width: 1300px;
+    min-height: 720px;
+    background: Theme.bg;
+    default-font-family: "PingFang SC";
+    default-font-size: 13px;
 
-    in-out property <string> source_path: "";
-    in-out property <[string]> target_paths: [];
-    in-out property <bool> is_copying: false;
-    in-out property <string> status_text: "就绪";
-    in-out property <string> speed_text: "0 B/s";
-    in-out property <string> eta_text: "--";
-    in-out property <string> hash_status_text: "待开始";
-    in-out property <int> error_count: 0;
-    in-out property <float> progress_ratio: 0;
-    in-out property <string> progress_line_text: "[----------] 0.00%";
-    in-out property <string> terminal_line: "等待任务开始...";
-    in-out property <string> version_text: "v0.1.0";
+    in property <string> version-text;
+    in property <[VolumeItem]> volumes;
+    in property <[TargetItem]> targets;
+    in property <[FileRow]> files;
+    in property <[KindItem]> kinds;
+    in property <[LogRow]> logs;
+    in property <[Cell]> cells;
+    in property <[Sample]> samples;
 
-    callback choose_source();
-    callback add_target();
-    callback remove_target(int);
-    callback start_copy();
-    callback cancel_copy();
+    in property <string> source-path;
+    in property <string> source-name;
+    in property <string> source-summary;
+    in property <string> matrix-note;
+    in property <bool> scanning;
 
-    VerticalBox {
-        spacing: 12px;
-        padding: 14px;
+    // 0 idle, 1 running, 2 stopping, 3 finished, 4 finished with failures, 5 interrupted
+    in property <int> stage;
+    in property <string> stage-text: "待命";
+    in property <string> hint;
+    in property <bool> can-start;
+    in property <string> report-path;
 
+    in property <float> written;
+    in property <float> verified;
+    in property <float> failed-ratio;
+    in property <string> percent: "0.0%";
+    in property <string> write-speed: "--";
+    in property <string> verify-speed: "--";
+    in property <string> peak-text;
+    in property <string> eta: "--";
+    in property <string> elapsed: "00:00:00";
+    in property <string> data-text: "--";
+    in property <string> files-text: "--";
+    in property <int> failed-count;
+
+    in-out property <bool> follow: true;
+    in-out property <length> files-y <=> file-list.viewport-y;
+    out property <length> files-visible: file-list.visible-height;
+    out property <length> row-height: 38px;
+
+    callback pick-volume(string);
+    callback choose-source();
+    callback refresh-volumes();
+    callback add-target();
+    callback remove-target(int);
+    callback start-copy();
+    callback cancel-copy();
+    callback open-report();
+
+    property <bool> busy: root.stage == 1 || root.stage == 2;
+    property <color> stage-tone: root.stage == 1 ? Theme.write
+        : root.stage == 3 ? Theme.good
+        : root.stage == 4 ? Theme.bad
+        : root.stage == 2 || root.stage == 5 ? Theme.warn
+        : Theme.dim;
+
+    VerticalLayout {
+        // Header
         Rectangle {
-            border-width: 0;
-            border-radius: 12px;
-            background: #0b1220;
-            height: 78px;
-
-            VerticalBox {
-                padding: 14px;
-                spacing: 2px;
-                Text {
-                    text: "GuardianCopy / 卫士拷贝";
-                    font-size: 24px;
-                    font-weight: 700;
-                    color: #f8fafc;
+            height: 50px;
+            background: Theme.panel;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+            HorizontalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                spacing: 12px;
+                Text { text: "GuardianCopy"; font-size: 16px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                Text { text: "卫士拷贝 " + root.version-text; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 100; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        height: 26px;
+                        border-radius: 13px;
+                        background: root.stage-tone.with-alpha(14%);
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 13px;
+                            spacing: 7px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    background: root.stage-tone;
+                                    opacity: root.busy ? 0.65 + 0.35 * sin(360deg * mod(animation-tick(), 1600ms) / 1600ms) : 1;
+                                }
+                            }
+                            Text { text: root.stage-text; font-size: 12px; font-weight: 600; color: root.stage-tone; vertical-alignment: center; }
+                        }
+                    }
                 }
-                Text {
-                    text: "Industrial Secure Copy Console";
-                    color: #94a3b8;
-                    font-size: 13px;
-                }
-                Text {
-                    text: "版本: " + root.version_text;
-                    color: #60a5fa;
-                    font-size: 12px;
-                }
+                Text { text: root.elapsed; font-family: Theme.mono; font-size: 14px; color: Theme.text; vertical-alignment: center; }
             }
         }
 
-        Rectangle {
-            border-width: 1px;
-            border-color: #dbe3ef;
-            border-radius: 12px;
-            background: #ffffff;
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 12px;
 
-            VerticalBox {
-                padding: 12px;
-                spacing: 8px;
-
-                Text {
-                    text: "源路径";
-                    font-size: 15px;
-                    font-weight: 600;
-                    color: #111827;
-                }
-
-                HorizontalBox {
-                    spacing: 8px;
-
-                    LineEdit {
-                        text: root.source_path;
-                        read-only: true;
-                        placeholder-text: "请选择源目录";
+            // Left: sources
+            VerticalLayout {
+                width: 264px;
+                spacing: 12px;
+                Panel {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Caption { text: "数据源"; horizontal-stretch: 1; }
+                            Btn { text: "刷新"; enabled: !root.busy; clicked => { root.refresh-volumes(); } }
+                            Btn { text: "文件夹"; enabled: !root.busy; clicked => { root.choose-source(); } }
+                        }
+                        ScrollView {
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                if root.volumes.length == 0 : Text {
+                                    text: "没有检测到外接存储。插入存储卡后会自动出现。";
+                                    wrap: word-wrap;
+                                    color: Theme.dim;
+                                    font-size: 12px;
+                                }
+                                for v in root.volumes : Rectangle {
+                                    property <bool> selected: v.path == root.source-path;
+                                    height: 68px;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: self.selected ? Theme.write : Theme.line;
+                                    background: self.selected ? Theme.write.with-alpha(9%)
+                                        : vt.has-hover && !root.busy ? Theme.raised.brighter(20%) : Theme.raised;
+                                    vt := TouchArea {
+                                        enabled: !root.busy;
+                                        mouse-cursor: root.busy ? default : pointer;
+                                        clicked => { root.pick-volume(v.path); }
+                                    }
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Text { text: v.name; font-weight: 600; color: Theme.text; overflow: elide; horizontal-stretch: 1; }
+                                            if v.is-card : Rectangle {
+                                                border-radius: 4px;
+                                                background: Theme.write.with-alpha(16%);
+                                                HorizontalLayout {
+                                                    padding-left: 6px;
+                                                    padding-right: 6px;
+                                                    Text { text: "相机卡"; font-size: 10px; color: Theme.write; vertical-alignment: center; }
+                                                }
+                                            }
+                                        }
+                                        Text { text: v.detail; font-size: 11px; color: Theme.dim; overflow: elide; }
+                                        Bar { ratio: v.used; tone: Theme.dim; height: 3px; }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    Button {
-                        text: "选择源路径";
-                        enabled: !root.is_copying;
-                        clicked => {
-                            root.choose_source();
+                }
+                Panel {
+                    vertical-stretch: 0;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 9px;
+                        Caption { text: "素材构成"; }
+                        if root.kinds.length == 0 : Text { text: "选择数据源后显示"; font-size: 12px; color: Theme.faint; }
+                        for k in root.kinds : VerticalLayout {
+                            spacing: 5px;
+                            HorizontalLayout {
+                                Text { text: k.name; font-size: 12px; color: Theme.text; horizontal-stretch: 1; }
+                                Text { text: k.detail; font-size: 11px; font-family: Theme.mono; color: Theme.dim; }
+                            }
+                            Bar { ratio: k.ratio; tone: Theme.write.with-alpha(70%); height: 3px; }
                         }
                     }
                 }
             }
-        }
 
-        Rectangle {
-            border-width: 1px;
-            border-color: #dbe3ef;
-            border-radius: 12px;
-            background: #ffffff;
+            // Center: progress
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 12px;
 
-            VerticalBox {
-                padding: 12px;
-                spacing: 8px;
-
-                HorizontalBox {
-                    spacing: 8px;
-
-                    Text {
-                        text: "目标路径（支持多个）";
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: #111827;
-                    }
-
-                    Button {
-                        text: "添加目标";
-                        enabled: !root.is_copying;
-                        clicked => {
-                            root.add_target();
+                Panel {
+                    height: 252px;
+                    HorizontalLayout {
+                        padding: 18px;
+                        spacing: 24px;
+                        Rings {
+                            width: 216px;
+                            height: 216px;
+                            written: root.written;
+                            verified: root.verified;
+                            failed: root.failed-ratio;
+                            percent: root.percent;
+                            caption: root.stage-text;
+                            caption-tone: root.stage-tone;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 12px;
+                            HorizontalLayout {
+                                spacing: 14px;
+                                Stat { label: "写入速度"; value: root.write-speed; tone: Theme.write; }
+                                Stat { label: "校验速度"; value: root.verify-speed; tone: Theme.verify; }
+                                Stat { label: "预计剩余"; value: root.eta; }
+                            }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                Stat { label: "已写入（各目标合计）"; value: root.data-text; }
+                                Stat { label: "完成文件"; value: root.files-text; }
+                                Stat { label: "失败"; value: root.failed-count; tone: root.failed-count > 0 ? Theme.bad : Theme.text; }
+                            }
+                            // Throughput: written grows up, verified grows down
+                            chart := Rectangle {
+                                vertical-stretch: 1;
+                                min-height: 80px;
+                                property <length> slot: self.width / max(1, root.samples.length);
+                                property <length> half: self.height / 2;
+                                Rectangle { y: chart.half; height: 1px; background: Theme.line; }
+                                for s[i] in root.samples : Rectangle {
+                                    x: i * chart.slot;
+                                    width: max(1px, chart.slot - 2px);
+                                    height: 100%;
+                                    Rectangle {
+                                        height: s.written * (chart.half - 3px);
+                                        y: chart.half - 1px - self.height;
+                                        background: Theme.write;
+                                        border-radius: 1px;
+                                    }
+                                    Rectangle {
+                                        height: s.verified * (chart.half - 3px);
+                                        y: chart.half + 2px;
+                                        background: Theme.verify;
+                                        border-radius: 1px;
+                                    }
+                                }
+                                Text { x: 0; y: 0; text: root.peak-text; font-size: 10px; color: Theme.faint; }
+                            }
                         }
                     }
                 }
 
-                if (root.target_paths.length == 0) : Text {
-                    text: "尚未添加目标路径";
-                    color: #64748b;
+                Panel {
+                    height: 142px;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 14px;
+                            Caption { text: "文件矩阵"; }
+                            Text { text: root.matrix-note; font-size: 11px; color: Theme.faint; vertical-alignment: center; horizontal-stretch: 100; overflow: elide; }
+                            Legend { text: "等待"; tone: Theme.track; }
+                            Legend { text: "写入"; tone: Theme.write; }
+                            Legend { text: "校验"; tone: Theme.verify; }
+                            Legend { text: "通过"; tone: Theme.good; }
+                            Legend { text: "失败"; tone: Theme.bad; }
+                        }
+                        // The cells always fill the panel: pick the row count that keeps them close to square.
+                        grid := Rectangle {
+                            vertical-stretch: 1;
+                            clip: true;
+                            property <int> count: max(1, root.cells.length);
+                            property <int> rows: clamp(ceil(sqrt(self.count * (self.height / 1px) / max(1, self.width / 1px))), 1, 9);
+                            property <int> cols: max(24, ceil(self.count / self.rows));
+                            property <length> cw: self.width / self.cols;
+                            property <length> ch: min(self.height / self.rows, 26px);
+                            for c[i] in root.cells : Rectangle {
+                                x: mod(i, grid.cols) * grid.cw;
+                                y: floor(i / grid.cols) * grid.ch;
+                                width: max(1px, grid.cw - 2px);
+                                height: grid.ch - 2px;
+                                border-radius: 2px;
+                                background: Theme.track;
+                                clip: true;
+                                if c.phase != 0 : Rectangle {
+                                    height: parent.height * clamp(c.fill, 0, 1);
+                                    y: parent.height - self.height;
+                                    background: Theme.phase-color(c.phase);
+                                }
+                            }
+                        }
+                    }
                 }
 
-                for target[index] in root.target_paths : Rectangle {
-                    border-width: 1px;
-                    border-color: #e2e8f0;
-                    border-radius: 8px;
-                    background: #ffffff;
-                    height: 46px;
-
-                    HorizontalBox {
-                        padding: 8px;
+                Panel {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 14px;
+                        padding-bottom: 6px;
                         spacing: 8px;
-
-                        Text {
-                            text: target;
-                            vertical-alignment: center;
-                            color: #111827;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Caption { text: root.source-name == "" ? "文件队列" : root.source-name; }
+                            Text { text: root.source-summary; font-size: 12px; color: Theme.dim; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            Btn {
+                                text: root.follow ? "跟随进度：开" : "跟随进度：关";
+                                clicked => { root.follow = !root.follow; }
+                            }
                         }
-                        Button {
-                            text: "移除";
-                            enabled: !root.is_copying;
-                            clicked => {
-                                root.remove_target(index);
+                        Rectangle {
+                            vertical-stretch: 1;
+                            file-list := ListView {
+                                for f in root.files : Rectangle {
+                                    height: root.row-height;
+                                    background: f.phase == 1 || f.phase == 2 ? Theme.phase-color(f.phase).with-alpha(8%) : transparent;
+                                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line.with-alpha(60%); }
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 14px;
+                                        spacing: 12px;
+                                        Text { width: 40px; text: f.kind; font-size: 10px; font-weight: 600; color: Theme.dim; vertical-alignment: center; overflow: elide; }
+                                        Text { width: 190px; text: f.name; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        Text { text: f.folder; font-size: 11px; color: Theme.faint; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
+                                        Text { width: 72px; text: f.size; font-family: Theme.mono; font-size: 11px; color: Theme.dim; horizontal-alignment: right; vertical-alignment: center; }
+                                        VerticalLayout {
+                                            width: 120px;
+                                            alignment: center;
+                                            spacing: 4px;
+                                            Bar { ratio: f.written; tone: Theme.write; height: 3px; }
+                                            Bar { ratio: f.verified; tone: Theme.verify; height: 3px; }
+                                        }
+                                        Text { width: 44px; text: Theme.phase-label(f.phase); font-size: 12px; color: Theme.phase-color(f.phase); horizontal-alignment: right; vertical-alignment: center; }
+                                    }
+                                }
+                            }
+                            if root.files.length == 0 : Text {
+                                text: root.scanning ? "正在扫描…" : "在左侧选择存储卡或文件夹";
+                                color: Theme.faint;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
                             }
                         }
                     }
                 }
             }
-        }
 
-        Rectangle {
-            height: 1px;
-            background: #e2e8f0;
-        }
-
-        Rectangle {
-            border-width: 1px;
-            border-color: #dbe3ef;
-            border-radius: 12px;
-            background: #ffffff;
-
-            VerticalBox {
-                padding: 12px;
-                spacing: 6px;
-
-                Text {
-                    text: "执行看板";
-                    font-size: 15px;
-                    font-weight: 600;
-                    color: #111827;
-                }
-
-                Rectangle {
-                    border-width: 1px;
-                    border-color: #dbe3ef;
-                    border-radius: 8px;
-                    background: #f8fafc;
-                    height: 28px;
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: parent.width * root.progress_ratio;
-                        height: parent.height;
-                        border-radius: 8px;
-                        background: #3b82f6;
+            // Right: targets, log, actions
+            VerticalLayout {
+                width: 312px;
+                spacing: 12px;
+                Panel {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            Caption { text: "拷贝目标"; horizontal-stretch: 1; }
+                            Btn { text: "添加目标"; enabled: !root.busy; clicked => { root.add-target(); } }
+                        }
+                        ScrollView {
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                if root.targets.length == 0 : Text {
+                                    text: "还没有目标。可以添加多个，每个目标独立写入和校验。";
+                                    wrap: word-wrap;
+                                    font-size: 12px;
+                                    color: Theme.dim;
+                                }
+                                for t[i] in root.targets : Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: t.failed > 0 ? Theme.bad
+                                        : t.phase == 1 || t.phase == 2 ? Theme.phase-color(t.phase).with-alpha(60%) : Theme.line;
+                                    background: Theme.raised;
+                                    VerticalLayout {
+                                        padding: 11px;
+                                        spacing: 7px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { text: t.name; font-weight: 600; color: Theme.text; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                                            if root.stage != 0 : Text { text: Theme.phase-label(t.phase); font-size: 12px; color: Theme.phase-color(t.phase); vertical-alignment: center; }
+                                            if !root.busy : Btn { text: "移除"; height: 22px; tone: Theme.bad; clicked => { root.remove-target(i); } }
+                                        }
+                                        Text { text: t.path; font-size: 11px; color: Theme.faint; overflow: elide; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { width: 26px; text: "写入"; font-size: 11px; color: Theme.dim; }
+                                            VerticalLayout { alignment: center; horizontal-stretch: 1; Bar { ratio: t.written; failed: t.failed-ratio; tone: Theme.write; height: 5px; } }
+                                            Text { width: 38px; text: floor(t.written * 100) + "%"; font-size: 11px; font-family: Theme.mono; color: Theme.text; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { width: 26px; text: "校验"; font-size: 11px; color: Theme.dim; }
+                                            VerticalLayout { alignment: center; horizontal-stretch: 1; Bar { ratio: t.verified; failed: t.failed-ratio; tone: Theme.verify; height: 5px; } }
+                                            Text { width: 38px; text: floor(t.verified * 100) + "%"; font-size: 11px; font-family: Theme.mono; color: Theme.text; horizontal-alignment: right; }
+                                        }
+                                        HorizontalLayout {
+                                            Text { text: t.space; font-size: 11px; color: Theme.dim; horizontal-stretch: 1; overflow: elide; }
+                                            Text { text: "通过 " + t.succeeded; font-size: 11px; color: Theme.good; }
+                                            Text { text: "  失败 " + t.failed; font-size: 11px; color: t.failed > 0 ? Theme.bad : Theme.faint; }
+                                        }
+                                        if t.warning != "" : Text { text: t.warning; font-size: 11px; color: Theme.warn; wrap: word-wrap; }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-
-                Text { text: root.progress_line_text; color: #0f172a; font-family: "Menlo"; }
-                Text { text: "状态: " + root.status_text; color: #111827; }
-                Text { text: "实时速度: " + root.speed_text; color: #111827; }
-                Text { text: "预计剩余: " + root.eta_text; color: #111827; }
-                Text { text: "哈希状态: " + root.hash_status_text; color: #111827; }
-                Text { text: "错误计数: " + root.error_count; color: #111827; }
-
-                Rectangle {
-                    border-width: 1px;
-                    border-color: #dbe3ef;
-                    border-radius: 8px;
-                    background: #0b1220;
-                    height: 56px;
-                    Text {
-                        x: 10px;
-                        y: 8px;
-                        text: "> " + root.terminal_line;
-                        color: #86efac;
-                        font-family: "Menlo";
-                        wrap: word-wrap;
+                Panel {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            Caption { text: "任务日志"; horizontal-stretch: 1; }
+                            Btn { text: "打开报告"; enabled: root.report-path != ""; clicked => { root.open-report(); } }
+                        }
+                        ListView {
+                            for l in root.logs : HorizontalLayout {
+                                height: l.level >= 2 ? 36px : 22px;
+                                spacing: 8px;
+                                Text { width: 56px; text: l.time; font-family: Theme.mono; font-size: 10px; color: Theme.faint; vertical-alignment: center; }
+                                Text {
+                                    text: l.text;
+                                    font-size: 11px;
+                                    wrap: l.level >= 2 ? word-wrap : no-wrap;
+                                    color: l.level == 1 ? Theme.good : l.level == 2 ? Theme.bad : l.level == 3 ? Theme.warn : Theme.dim;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                }
+                            }
+                        }
                     }
                 }
-            }
-        }
-
-        HorizontalBox {
-            spacing: 8px;
-            alignment: end;
-
-            Button {
-                text: root.is_copying ? "拷贝中..." : "开始拷贝";
-                enabled: root.source_path != "" && root.target_paths.length > 0 && !root.is_copying;
-                clicked => {
-                    root.start_copy();
-                }
-            }
-
-            Button {
-                text: "中断拷贝";
-                enabled: root.is_copying;
-                clicked => {
-                    root.cancel_copy();
+                VerticalLayout {
+                    spacing: 8px;
+                    Text { text: root.hint; font-size: 12px; color: Theme.dim; wrap: word-wrap; horizontal-alignment: center; }
+                    if !root.busy : Btn {
+                        height: 42px;
+                        primary: true;
+                        text: "开始拷贝并校验";
+                        enabled: root.can-start;
+                        clicked => { root.start-copy(); }
+                    }
+                    if root.busy : Btn {
+                        height: 42px;
+                        text: root.stage == 2 ? "正在停止…" : "中断拷贝";
+                        tone: Theme.bad;
+                        enabled: root.stage == 1;
+                        clicked => { root.cancel-copy(); }
+                    }
                 }
             }
         }

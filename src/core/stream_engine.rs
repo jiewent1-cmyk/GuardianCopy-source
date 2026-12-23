@@ -1,5 +1,4 @@
 use std::fmt::{Display, Formatter};
-use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
@@ -17,6 +16,7 @@ pub struct HashResult {
 pub enum StreamEngineError {
     InvalidBlockSize { provided: usize },
     Io(std::io::Error),
+    Stopped,
 }
 
 impl Display for StreamEngineError {
@@ -29,6 +29,7 @@ impl Display for StreamEngineError {
                 )
             }
             Self::Io(err) => write!(f, "io error: {err}"),
+            Self::Stopped => write!(f, "hashing stopped"),
         }
     }
 }
@@ -41,21 +42,24 @@ impl From<std::io::Error> for StreamEngineError {
     }
 }
 
+#[cfg(test)]
 pub fn hash_file_buffered(path: &Path, block_size: usize) -> Result<HashResult, StreamEngineError> {
-    hash_file_buffered_with_progress(path, block_size, |_bytes| {})
+    hash_file_buffered_while(path, block_size, |_bytes| true)
 }
 
-pub fn hash_file_buffered_with_progress<F>(
+/// Hashes a file, calling `on_block` with the size of each block read.
+/// Returning `false` stops the hash.
+pub fn hash_file_buffered_while<F>(
     path: &Path,
     block_size: usize,
-    mut on_block_read: F,
+    mut on_block: F,
 ) -> Result<HashResult, StreamEngineError>
 where
-    F: FnMut(u64),
+    F: FnMut(u64) -> bool,
 {
     validate_block_size(block_size)?;
 
-    let file = File::open(path)?;
+    let file = crate::core::uncached::open(path)?;
     let mut reader = BufReader::with_capacity(block_size, file);
     let mut hasher = blake3::Hasher::new();
     let mut total_bytes = 0_u64;
@@ -69,7 +73,9 @@ where
 
         hasher.update(&buffer[..bytes_in_block]);
         total_bytes += bytes_in_block as u64;
-        on_block_read(total_bytes);
+        if !on_block(bytes_in_block as u64) {
+            return Err(StreamEngineError::Stopped);
+        }
     }
 
     Ok(HashResult {
@@ -91,6 +97,7 @@ fn validate_block_size(block_size: usize) -> Result<(), StreamEngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -122,15 +129,16 @@ mod tests {
         let file_path = create_temp_file_with_bytes(&payload).unwrap();
 
         let mut progress_events = Vec::new();
-        let result = hash_file_buffered_with_progress(&file_path, MIN_BLOCK_SIZE, |bytes| {
+        let result = hash_file_buffered_while(&file_path, MIN_BLOCK_SIZE, |bytes| {
             progress_events.push(bytes);
+            true
         })
         .unwrap();
 
         assert_eq!(result.bytes_read as usize, payload.len());
         assert_eq!(progress_events.len(), 2);
         assert_eq!(progress_events[0] as usize, MIN_BLOCK_SIZE);
-        assert_eq!(progress_events[1] as usize, payload.len());
+        assert_eq!(progress_events[1] as usize, MIN_BLOCK_SIZE / 2);
     }
 
     fn create_temp_file_with_bytes(bytes: &[u8]) -> Result<PathBuf, std::io::Error> {

@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::core::placement::Placed;
 use crate::core::resilient::{FileCopyOutcome, FileCopyStatus};
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,7 @@ pub struct AuditReportInput {
 #[derive(Debug, Clone)]
 pub struct AuditReportPaths {
     pub markdown: PathBuf,
+    #[allow(dead_code)]
     pub text: PathBuf,
 }
 
@@ -69,14 +71,11 @@ fn build_markdown(input: &AuditReportInput) -> String {
     let _ = writeln!(&mut out);
     let _ = writeln!(&mut out, "## 详细结果");
     let _ = writeln!(&mut out);
-    let _ = writeln!(&mut out, "| 状态 | 源文件 | 目标文件 | 尝试次数 | 错误 |");
+    let _ = writeln!(&mut out, "| 状态 | 源文件 | 目标文件 | 尝试次数 | 说明 |");
     let _ = writeln!(&mut out, "|---|---|---|---:|---|");
     for outcome in &input.outcomes {
         let status = status_label(&outcome.status);
-        let error = outcome
-            .last_error
-            .as_ref()
-            .map_or("-".to_string(), |e| e.replace('|', "/"));
+        let error = remark(outcome).replace('|', "/");
         let _ = writeln!(
             &mut out,
             "| {status} | `{}` | `{}` | {} | {} |",
@@ -121,13 +120,13 @@ fn build_text(input: &AuditReportInput) -> String {
     for (index, outcome) in input.outcomes.iter().enumerate() {
         let _ = writeln!(
             &mut out,
-            "{}. [{}] {} -> {} | attempts={} | error={}",
+            "{}. [{}] {} -> {} | attempts={} | {}",
             index + 1,
             status_label(&outcome.status),
             outcome.source.display(),
             outcome.destination.display(),
             outcome.attempts,
-            outcome.last_error.as_deref().unwrap_or("-")
+            remark(outcome)
         );
     }
 
@@ -140,6 +139,15 @@ fn average_bytes_per_second(bytes: u64, elapsed: Duration) -> u64 {
         0
     } else {
         (bytes as f64 / secs) as u64
+    }
+}
+
+fn remark(outcome: &FileCopyOutcome) -> &str {
+    match (&outcome.last_error, &outcome.placed) {
+        (Some(error), _) => error,
+        (None, Placed::Copied) => "-",
+        (None, Placed::Renamed(_)) => "目标有同名的不同文件，已改名保存",
+        (None, Placed::AlreadyThere(_)) => "目标已有内容相同的文件，没有重复写入",
     }
 }
 
@@ -198,6 +206,7 @@ mod tests {
         let outcome = FileCopyOutcome {
             source: PathBuf::from("/tmp/src.bin"),
             destination: PathBuf::from("/tmp/dst.bin"),
+            placed: Placed::Copied,
             status: FileCopyStatus::Succeeded,
             attempts: 1,
             verification_passed: true,

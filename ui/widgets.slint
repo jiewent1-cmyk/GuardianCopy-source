@@ -1,0 +1,146 @@
+import { Theme } from "theme.slint";
+
+export component Btn inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <color> tone: Theme.write;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.text;
+    height: 28px;
+    min-width: label.preferred-width + 22px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    border-width: 1px;
+    opacity: root.enabled ? 1 : 0.4;
+    border-color: root.primary || ta.has-hover ? root.tone : Theme.line;
+    background: root.primary
+        ? (ta.has-hover && root.enabled ? root.tone.brighter(15%) : root.tone)
+        : (ta.has-hover && root.enabled ? root.tone.with-alpha(16%) : Theme.raised);
+
+    label := Text {
+        text: root.text;
+        font-size: 12px;
+        font-weight: root.primary ? 700 : 500;
+        color: root.primary ? #04121a : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Panel inherits Rectangle {
+    background: Theme.panel;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.line;
+}
+
+export component Caption inherits Text {
+    font-size: 13px;
+    font-weight: 600;
+    color: Theme.text;
+    vertical-alignment: center;
+}
+
+export component Bar inherits Rectangle {
+    in property <float> ratio;
+    in property <brush> tone: Theme.write;
+    in property <float> failed;
+    height: 4px;
+    border-radius: self.height / 2;
+    background: Theme.track;
+    clip: true;
+    // The failed share follows directly after the good one.
+    if root.failed > 0 : Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.ratio + root.failed, 0, 1);
+        background: Theme.bad;
+    }
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.ratio, 0, 1);
+        border-radius: parent.border-radius;
+        background: root.tone;
+    }
+}
+
+export component Stat inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <color> tone: Theme.text;
+    spacing: 3px;
+    horizontal-stretch: 1;
+    // Same base width for every Stat keeps the columns of both rows aligned.
+    preferred-width: 0px;
+    min-width: 0px;
+    Text { text: root.label; font-size: 11px; color: Theme.dim; }
+    Text {
+        text: root.value;
+        font-size: 15px;
+        font-weight: 600;
+        font-family: Theme.mono;
+        color: root.tone;
+        overflow: elide;
+    }
+}
+
+component Arc inherits Path {
+    in property <float> ratio;
+    in property <float> r;
+    private property <float> t: clamp(root.ratio, 0, 0.9999);
+    viewbox-width: 200;
+    viewbox-height: 200;
+    fill: transparent;
+    MoveTo { x: 100; y: 100 - root.r; }
+    ArcTo {
+        radius-x: root.r;
+        radius-y: root.r;
+        sweep: true;
+        large-arc: root.t > 0.5;
+        x: 100 + root.r * sin(root.t * 360deg);
+        y: 100 - root.r * cos(root.t * 360deg);
+    }
+}
+
+// Outer ring: written. Inner ring: read back and verified.
+export component Rings inherits Rectangle {
+    in property <float> written;
+    in property <float> verified;
+    in property <float> failed;
+    in property <string> percent;
+    in property <string> caption;
+    in property <color> caption-tone;
+
+    Arc { r: 92; ratio: 1; stroke: Theme.track; stroke-width: 10px; }
+    Arc { r: 76; ratio: 1; stroke: Theme.track; stroke-width: 10px; }
+    if root.failed > 0 : Arc { r: 92; ratio: root.written + root.failed; stroke: Theme.bad; stroke-width: 10px; }
+    if root.failed > 0 : Arc { r: 76; ratio: root.verified + root.failed; stroke: Theme.bad; stroke-width: 10px; }
+    if root.written > 0 : Arc { r: 92; ratio: root.written; stroke: Theme.write; stroke-width: 10px; }
+    if root.verified > 0 : Arc { r: 76; ratio: root.verified; stroke: Theme.verify; stroke-width: 10px; }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        Text {
+            text: root.percent;
+            horizontal-alignment: center;
+            font-family: Theme.mono;
+            font-size: 30px;
+            font-weight: 700;
+            color: Theme.text;
+        }
+        Text {
+            text: root.caption;
+            horizontal-alignment: center;
+            font-size: 12px;
+            color: root.caption-tone;
+        }
+    }
+}

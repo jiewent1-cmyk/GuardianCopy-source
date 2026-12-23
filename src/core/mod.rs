@@ -3,3 +3,7 @@ pub mod pipeline;
 pub mod resilient;
 pub mod metadata;
 pub mod report;
+pub mod progress;
+pub mod volumes;
+pub mod placement;
+pub mod uncached;

@@ -3,11 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use crate::core::metadata::sync_basic_file_metadata;
-use crate::core::pipeline::{
-    copy_and_verify_file_cancelable, PipelineError, WriteVerifyResult,
-    DEFAULT_CHANNEL_DEPTH,
-};
+use crate::core::placement::{place_file, Placed};
+use crate::core::pipeline::{PipelineError, DEFAULT_CHANNEL_DEPTH};
+use crate::core::progress::{Phase, TargetProgress};
 use crate::core::stream_engine::DEFAULT_BLOCK_SIZE;
 
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
@@ -16,6 +14,8 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 pub struct FileCopyJob {
     pub source: PathBuf,
     pub destination: PathBuf,
+    /// Size found by the scan, used to account for the file in the progress totals.
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +29,7 @@ pub enum FileCopyStatus {
 pub struct FileCopyOutcome {
     pub source: PathBuf,
     pub destination: PathBuf,
+    pub placed: Placed,
     pub status: FileCopyStatus,
     pub attempts: u32,
     pub verification_passed: bool,
@@ -60,10 +61,11 @@ impl Default for RetryConfig {
     }
 }
 
+#[cfg(test)]
 pub fn execute_jobs_with_retry(jobs: &[FileCopyJob], config: &RetryConfig) -> BatchCopyOutcome {
     let mut files = Vec::with_capacity(jobs.len());
     for job in jobs {
-        files.push(execute_single_job_with_retry(job, config, None));
+        files.push(execute_single_job_with_retry(job, config, None, Arc::default()));
     }
 
     summarize_outcomes(files)
@@ -71,29 +73,34 @@ pub fn execute_jobs_with_retry(jobs: &[FileCopyJob], config: &RetryConfig) -> Ba
 
 pub fn execute_multi_target_copy_with_retry_cancelable(
     source: &std::path::Path,
+    source_bytes: u64,
     destinations: &[PathBuf],
     config: &RetryConfig,
     cancel_flag: Option<Arc<AtomicBool>>,
+    progress: &[Arc<TargetProgress>],
 ) -> BatchCopyOutcome {
     let mut handles = Vec::with_capacity(destinations.len());
-    for destination in destinations {
+    for (index, destination) in destinations.iter().enumerate() {
         let job = FileCopyJob {
             source: source.to_path_buf(),
             destination: destination.clone(),
+            bytes: source_bytes,
         };
         let cfg = config.clone();
         let flag = cancel_flag.clone();
+        let live = progress.get(index).cloned().unwrap_or_default();
 
-        handles.push(thread::spawn(move || execute_single_job_with_retry(&job, &cfg, flag)));
+        handles.push(thread::spawn(move || execute_single_job_with_retry(&job, &cfg, flag, live)));
     }
 
     let mut files = Vec::with_capacity(destinations.len());
-    for handle in handles {
+    for (handle, destination) in handles.into_iter().zip(destinations) {
         match handle.join() {
             Ok(outcome) => files.push(outcome),
             Err(_) => files.push(FileCopyOutcome {
                 source: source.to_path_buf(),
-                destination: PathBuf::new(),
+                destination: destination.clone(),
+                placed: Placed::Copied,
                 status: FileCopyStatus::FailedAndSkipped,
                 attempts: 1,
                 verification_passed: false,
@@ -109,12 +116,14 @@ fn execute_single_job_with_retry(
     job: &FileCopyJob,
     config: &RetryConfig,
     cancel_flag: Option<Arc<AtomicBool>>,
+    progress: Arc<TargetProgress>,
 ) -> FileCopyOutcome {
     let max_attempts = config.max_attempts.max(1);
     let mut attempts = 0_u32;
     let mut last_error = None;
     let mut succeeded = false;
     let mut cancelled = false;
+    let mut placed = Placed::Copied;
 
     while attempts < max_attempts {
         if let Some(flag) = &cancel_flag {
@@ -131,28 +140,22 @@ fn execute_single_job_with_retry(
             .as_ref()
             .map(Arc::clone)
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let copy_result = copy_and_verify_file_cancelable(
+        let result = place_file(
             &job.source,
             &job.destination,
             config.block_size,
             config.channel_depth,
-            flag,
+            &flag,
+            &progress,
         );
 
-        match copy_result {
-            Ok(WriteVerifyResult { verification, .. }) if verification.hash_matched => {
-                match sync_basic_file_metadata(&job.source, &job.destination) {
-                    Ok(()) => {
-                        succeeded = true;
-                        break;
-                    }
-                    Err(err) => {
-                        last_error = Some(err.to_string());
-                    }
-                }
-            }
-            Ok(_) => {
-                last_error = Some("hash verification mismatch".to_string());
+        match result {
+            Ok(result) => {
+                succeeded = true;
+                // An error of an earlier attempt no longer matters.
+                last_error = None;
+                placed = result;
+                break;
             }
             Err(PipelineError::Cancelled) => {
                 cancelled = true;
@@ -173,9 +176,22 @@ fn execute_single_job_with_retry(
         FileCopyStatus::FailedAndSkipped
     };
 
+    progress.settle(
+        match status {
+            FileCopyStatus::Succeeded => Phase::Done,
+            FileCopyStatus::FailedAndSkipped => Phase::Failed,
+            FileCopyStatus::Cancelled => Phase::Cancelled,
+        },
+        job.bytes,
+    );
+
     FileCopyOutcome {
         source: job.source.clone(),
-        destination: job.destination.clone(),
+        destination: match &placed {
+            Placed::Copied => job.destination.clone(),
+            Placed::Renamed(path) | Placed::AlreadyThere(path) => path.clone(),
+        },
+        placed,
         status,
         attempts,
         verification_passed: succeeded,
@@ -219,10 +235,12 @@ mod tests {
             FileCopyJob {
                 source: valid_source.clone(),
                 destination: valid_destination.clone(),
+                bytes: valid_payload.len() as u64,
             },
             FileCopyJob {
                 source: missing_source.clone(),
                 destination: missing_destination.clone(),
+                bytes: 0,
             },
         ];
         let config = RetryConfig {
@@ -251,6 +269,7 @@ mod tests {
         let jobs = vec![FileCopyJob {
             source: missing_source,
             destination,
+            bytes: 0,
         }];
 
         let config = RetryConfig {
@@ -289,7 +308,7 @@ mod tests {
         };
 
         let batch =
-            execute_multi_target_copy_with_retry_cancelable(&source, &destinations, &config, None);
+            execute_multi_target_copy_with_retry_cancelable(&source, payload.len() as u64, &destinations, &config, None, &[]);
 
         assert_eq!(batch.total_files, 3);
         assert_eq!(batch.succeeded_files, 2);

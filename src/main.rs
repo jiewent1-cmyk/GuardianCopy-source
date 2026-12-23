@@ -1,401 +1,757 @@
 use std::cell::RefCell;
-use std::fs;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-mod core;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
-use core::report::{write_audit_report, AuditReportInput};
-use core::resilient::{
-    execute_jobs_with_retry, execute_multi_target_copy_with_retry_cancelable, FileCopyJob,
-    FileCopyOutcome, FileCopyStatus, RetryConfig,
-};
+mod core;
+mod session;
+
+use crate::core::progress::Phase;
+use crate::core::volumes::{disk_space, list_volumes, mounted_names, Volume};
+use session::{scan, target_inside_source, Event, Finish, Level, Session, SourceFile};
 
 slint::include_modules!();
+
+const MAX_CELLS: usize = 600;
+const CHART_SAMPLES: usize = 80;
+const POLL: Duration = Duration::from_millis(100);
+const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+/// Speeds are averaged over this many samples (3 s).
+const SPEED_WINDOW: usize = 6;
+
+/// Everything the UI thread owns besides the window itself.
+struct App {
+    ui: slint::Weak<MainWindow>,
+    source: Option<PathBuf>,
+    /// `None` while scanning or when the scan failed.
+    files: Option<Arc<Vec<SourceFile>>>,
+    target_roots: Vec<PathBuf>,
+    volumes: Vec<Volume>,
+    mounts: Vec<OsString>,
+    scan_id: Arc<AtomicU64>,
+    run: Option<Run>,
+
+    volume_model: Rc<VecModel<VolumeItem>>,
+    target_model: Rc<VecModel<TargetItem>>,
+    file_model: Rc<VecModel<FileRow>>,
+    cell_model: Rc<VecModel<Cell>>,
+    log_model: Rc<VecModel<LogRow>>,
+    sample_model: Rc<VecModel<Sample>>,
+}
+
+struct Run {
+    session: Arc<Session>,
+    /// First file whose final state is not on screen yet.
+    next_unsettled: usize,
+    /// (time, total written, total verified)
+    history: Vec<(Instant, u64, u64)>,
+    speeds: Vec<(f64, f64)>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the app state. UI thread only.
+fn with_app(f: impl FnOnce(&mut App, &MainWindow)) {
+    APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else { return };
+        let Some(ui) = app.ui.upgrade() else { return };
+        f(app, &ui);
+    });
+}
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     ui.set_version_text(format!("v{}", env!("CARGO_PKG_VERSION")).into());
-    let target_paths: Rc<RefCell<Vec<slint::SharedString>>> = Rc::new(RefCell::new(Vec::new()));
-    let cancel_flag = Arc::new(AtomicBool::new(false));
 
-    {
-        let ui_weak = ui.as_weak();
-        ui.on_choose_source(move || {
-            if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_source_path(path.display().to_string().into());
-                }
+    let app = App {
+        ui: ui.as_weak(),
+        source: None,
+        files: None,
+        target_roots: Vec::new(),
+        volumes: Vec::new(),
+        mounts: mounted_names(),
+        scan_id: Arc::default(),
+        run: None,
+        volume_model: Rc::default(),
+        target_model: Rc::default(),
+        file_model: Rc::default(),
+        cell_model: Rc::default(),
+        log_model: Rc::default(),
+        sample_model: Rc::default(),
+    };
+    ui.set_volumes(ModelRc::from(app.volume_model.clone()));
+    ui.set_targets(ModelRc::from(app.target_model.clone()));
+    ui.set_files(ModelRc::from(app.file_model.clone()));
+    ui.set_cells(ModelRc::from(app.cell_model.clone()));
+    ui.set_logs(ModelRc::from(app.log_model.clone()));
+    ui.set_samples(ModelRc::from(app.sample_model.clone()));
+    APP.set(Some(app));
+    with_app(|app, ui| {
+        app.reset_samples();
+        app.refresh_hint(ui);
+    });
+
+    ui.on_pick_volume(|path| with_app(|app, ui| app.select_source(ui, PathBuf::from(path.as_str()))));
+    // The dialogs run a nested event loop, so the app state must not be borrowed while they are open.
+    ui.on_choose_source(|| {
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            with_app(|app, ui| app.select_source(ui, path));
+        }
+    });
+    ui.on_add_target(|| {
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            with_app(|app, ui| app.add_target(ui, path));
+        }
+    });
+    ui.on_remove_target(|index| {
+        with_app(|app, ui| {
+            let index = index as usize;
+            if !app.running() && index < app.target_roots.len() {
+                app.target_roots.remove(index);
+                app.rebuild_targets();
+                app.refresh_hint(ui);
             }
         });
-    }
-
-    {
-        let ui_weak = ui.as_weak();
-        let targets = Rc::clone(&target_paths);
-        ui.on_add_target(move || {
-            if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                let path_text = path.display().to_string();
-                let mut state = targets.borrow_mut();
-                if !state.iter().any(|p| p.as_str() == path_text) {
-                    state.push(path_text.into());
-                    if let Some(ui) = ui_weak.upgrade() {
-                        ui.set_target_paths(state.as_slice().into());
-                    }
-                }
+    });
+    ui.on_refresh_volumes(load_volumes);
+    ui.on_start_copy(|| with_app(App::start));
+    ui.on_cancel_copy(|| {
+        with_app(|app, ui| {
+            if let Some(run) = &app.run {
+                run.session.cancel();
+                ui.set_stage(2);
+                ui.set_stage_text("正在停止".into());
             }
         });
-    }
-
-    {
-        let ui_weak = ui.as_weak();
-        let targets = Rc::clone(&target_paths);
-        ui.on_remove_target(move |index| {
-            let mut state = targets.borrow_mut();
-            let idx = usize::try_from(index).unwrap_or(usize::MAX);
-            if idx < state.len() {
-                state.remove(idx);
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_target_paths(state.as_slice().into());
-                }
-            }
+    });
+    ui.on_open_report(|| {
+        with_app(|_, ui| {
+            let _ = std::process::Command::new("open").arg(ui.get_report_path().as_str()).spawn();
         });
-    }
+    });
 
-    {
-        let ui_weak = ui.as_weak();
-        let targets = Rc::clone(&target_paths);
-        let cancel_for_start = Arc::clone(&cancel_flag);
-        ui.on_start_copy(move || {
-            let source = if let Some(ui) = ui_weak.upgrade() {
-                ui.get_source_path().to_string()
-            } else {
-                return;
-            };
+    load_volumes();
+    let volume_timer = Timer::default();
+    volume_timer.start(TimerMode::Repeated, Duration::from_secs(3), watch_mounts);
+    let poll_timer = Timer::default();
+    poll_timer.start(TimerMode::Repeated, POLL, || with_app(App::poll));
 
-            let selected_targets: Vec<String> = targets
-                .borrow()
-                .iter()
-                .map(|s| s.as_str().to_string())
-                .collect();
-
-            if selected_targets.is_empty() || source.is_empty() {
-                return;
-            }
-
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_is_copying(true);
-                ui.set_status_text("正在准备任务...".into());
-                ui.set_speed_text("0 B/s".into());
-                ui.set_eta_text("--".into());
-                ui.set_hash_status_text("待计算".into());
-                ui.set_error_count(0);
-                ui.set_progress_ratio(0.0);
-                ui.set_progress_line_text(build_cli_progress_line(0.0).into());
-                ui.set_terminal_line("扫描目录并建立拷贝计划...".into());
-            }
-
-            cancel_for_start.store(false, Ordering::Relaxed);
-            let weak_for_thread = ui_weak.clone();
-            let cancel_for_thread = Arc::clone(&cancel_for_start);
-            std::thread::spawn(move || {
-                run_copy_task(source, selected_targets, weak_for_thread, cancel_for_thread);
-            });
-        });
-    }
-
-    {
-        let ui_weak = ui.as_weak();
-        let cancel_for_button = Arc::clone(&cancel_flag);
-        ui.on_cancel_copy(move || {
-            cancel_for_button.store(true, Ordering::Relaxed);
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_terminal_line("收到中断请求，正在安全停止...".into());
-                ui.set_status_text("正在中断任务...".into());
-            }
-        });
-    }
-
+    #[cfg(feature = "devtools")]
+    let _dev = dev_autorun();
     ui.run()
 }
 
-fn run_copy_task(
-    source_root: String,
-    target_roots: Vec<String>,
-    ui_weak: slint::Weak<MainWindow>,
-    cancel_flag: Arc<AtomicBool>,
-) {
-    let source_root = PathBuf::from(source_root);
-    if !source_root.is_dir() {
-        update_ui(&ui_weak, |ui| {
-            ui.set_status_text("源路径不是有效目录".into());
-            ui.set_is_copying(false);
+/// `devtools` builds only: `--source DIR --target DIR... [--start] [--cancel-after MS]` drives the UI for screenshots.
+#[cfg(feature = "devtools")]
+fn dev_autorun() -> Timer {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let values = |flag: &str| -> Vec<String> {
+        args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect()
+    };
+    with_app(|app, ui| {
+        for source in values("--source") {
+            app.select_source(ui, source.into());
+        }
+        for target in values("--target") {
+            app.add_target(ui, target.into());
+        }
+    });
+    let mut start = args.iter().any(|a| a == "--start");
+    let cancel = values("--cancel-after").first().and_then(|v| v.parse().ok());
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+        with_app(|app, ui| {
+            // Wait for the scan before starting.
+            if !start || !ui.get_can_start() {
+                return;
+            }
+            start = false;
+            app.start(ui);
+            if let Some(ms) = cancel {
+                let ui = ui.as_weak();
+                Timer::single_shot(Duration::from_millis(ms), move || ui.unwrap().invoke_cancel_copy());
+            }
         });
-        return;
+    });
+    timer
+}
+
+/// Looks at the mounted volumes off the UI thread: a sleeping disk can take seconds to answer.
+fn load_volumes() {
+    std::thread::spawn(|| {
+        let volumes = list_volumes();
+        let _ = slint::invoke_from_event_loop(move || with_app(|app, _| app.set_volumes(volumes)));
+    });
+}
+
+/// Reloads the list when something was mounted or ejected. Only reads the names in /Volumes,
+/// so idle external disks are left alone.
+fn watch_mounts() {
+    std::thread::spawn(|| {
+        let names = mounted_names();
+        let _ = slint::invoke_from_event_loop(move || {
+            let mut changed = false;
+            with_app(|app, _| {
+                changed = app.mounts != names;
+                app.mounts = names;
+            });
+            if changed {
+                load_volumes();
+            }
+        });
+    });
+}
+
+impl App {
+    fn running(&self) -> bool {
+        self.run.is_some()
     }
 
-    let source_files = match collect_files_recursively(&source_root) {
-        Ok(files) => files,
-        Err(err) => {
-            let message = format!("扫描源目录失败: {err}");
-            update_ui(&ui_weak, move |ui| {
-                ui.set_status_text(message.into());
-                ui.set_is_copying(false);
-            });
+    fn set_volumes(&mut self, volumes: Vec<Volume>) {
+        if volumes == self.volumes {
             return;
         }
-    };
-
-    if source_files.is_empty() {
-        update_ui(&ui_weak, |ui| {
-            ui.set_status_text("源目录中没有可拷贝文件".into());
-            ui.set_is_copying(false);
-        });
-        return;
+        let items: Vec<VolumeItem> = volumes
+            .iter()
+            .map(|v| VolumeItem {
+                name: v.name.as_str().into(),
+                path: v.path.display().to_string().into(),
+                detail: format!("可用 {} / 共 {}", bytes_text(v.available), bytes_text(v.total)).into(),
+                used: ratio(v.total.saturating_sub(v.available), v.total),
+                is_card: v.is_card,
+            })
+            .collect();
+        self.volume_model.set_vec(items);
+        self.volumes = volumes;
     }
 
-    let total_files = source_files.len();
-    let total_bytes = source_files
-        .iter()
-        .filter_map(|file| fs::metadata(file).ok().map(|m| m.len()))
-        .sum::<u64>();
-    let target_roots: Vec<PathBuf> = target_roots.into_iter().map(PathBuf::from).collect();
-
-    let mut processed_files = 0usize;
-    let mut processed_bytes = 0u64;
-    let mut matched_count = 0usize;
-    let mut mismatch_count = 0usize;
-    let mut error_count = 0i32;
-    let mut all_outcomes: Vec<FileCopyOutcome> = Vec::new();
-    let start = Instant::now();
-
-    for file in source_files {
-        if cancel_flag.load(Ordering::Relaxed) {
-            update_ui(&ui_weak, |ui| {
-                ui.set_terminal_line("任务已被用户中断".into());
-            });
-            break;
+    fn select_source(&mut self, ui: &MainWindow, path: PathBuf) {
+        if self.running() {
+            return;
         }
+        ui.set_source_path(path.display().to_string().into());
+        ui.set_source_name(folder_name(&path).into());
+        ui.set_source_summary("正在扫描…".into());
+        ui.set_scanning(true);
+        self.source = Some(path.clone());
+        self.files = None;
+        self.file_model.set_vec(Vec::new());
+        self.cell_model.set_vec(Vec::new());
+        ui.set_kinds(ModelRc::default());
+        ui.set_matrix_note("".into());
+        self.reset_progress(ui);
+        self.rebuild_targets();
+        self.refresh_hint(ui);
 
-        let relative = match file.strip_prefix(&source_root) {
-            Ok(p) => p.to_path_buf(),
-            Err(_) => file.clone(),
-        };
-
-        let mut destination_files = Vec::with_capacity(target_roots.len());
-        for target_root in &target_roots {
-            let destination = target_root.join(&relative);
-            if let Some(parent) = destination.parent() {
-                if let Err(err) = fs::create_dir_all(parent) {
-                    error_count += 1;
-                    mismatch_count += 1;
-                    let error_count_value = error_count;
-                    let message = format!("创建目标目录失败: {} ({err})", parent.display());
-                    all_outcomes.push(FileCopyOutcome {
-                        source: file.clone(),
-                        destination: destination.clone(),
-                        status: FileCopyStatus::FailedAndSkipped,
-                        attempts: 1,
-                        verification_passed: false,
-                        last_error: Some(message.clone()),
+        // A newer selection makes the older scan stop.
+        let id = self.scan_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let current = Arc::clone(&self.scan_id);
+        std::thread::spawn(move || {
+            let mut last = Instant::now();
+            let result = scan(&path, |count, bytes| {
+                if last.elapsed() > Duration::from_millis(150) {
+                    last = Instant::now();
+                    let text = format!("正在扫描… {count} 个文件，{}", bytes_text(bytes));
+                    let current = Arc::clone(&current);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(|_, ui| {
+                            if current.load(Ordering::Relaxed) == id {
+                                ui.set_source_summary(text.into());
+                            }
+                        })
                     });
-                    update_ui(&ui_weak, move |ui| {
-                        ui.set_error_count(error_count_value);
-                        ui.set_status_text(message.into());
-                        ui.set_terminal_line("mkdir failed -> skip".into());
-                    });
-                    continue;
                 }
-            }
-            destination_files.push(destination);
-        }
-
-        if destination_files.is_empty() {
-            processed_files += 1;
-            continue;
-        }
-
-        let config = RetryConfig::default();
-        let batch = if destination_files.len() == 1 {
-            let jobs = vec![FileCopyJob {
-                source: file.clone(),
-                destination: destination_files[0].clone(),
-            }];
-            execute_jobs_with_retry(&jobs, &config)
-        } else {
-            execute_multi_target_copy_with_retry_cancelable(
-                &file,
-                &destination_files,
-                &config,
-                Some(Arc::clone(&cancel_flag)),
-            )
-        };
-        all_outcomes.extend(batch.files.clone());
-        matched_count += batch.succeeded_files;
-        mismatch_count += batch.skipped_files;
-        error_count += i32::try_from(batch.skipped_files).unwrap_or(i32::MAX);
-        processed_files += 1;
-        processed_bytes += fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-
-        let elapsed = start.elapsed().max(Duration::from_millis(1));
-        let speed = (processed_bytes as f64) / elapsed.as_secs_f64();
-        let remaining_bytes = total_bytes.saturating_sub(processed_bytes);
-        let eta_seconds = if speed > 0.0 {
-            (remaining_bytes as f64 / speed).round() as u64
-        } else {
-            0
-        };
-
-        let progress_text = format!(
-            "处理中 ({processed_files}/{total_files}): {}",
-            relative.display()
-        );
-        let speed_text = format!("{}/s", human_readable_bytes(speed as u64));
-        let eta_text = human_readable_duration(eta_seconds);
-        let hash_text = format!("匹配 {} | 失败 {}", matched_count, mismatch_count);
-        let error_count_value = error_count;
-        let total_jobs_estimate = total_files.saturating_mul(target_roots.len()).max(1);
-        let jobs_done = matched_count + mismatch_count;
-        let progress_ratio = (jobs_done as f32 / total_jobs_estimate as f32).clamp(0.0, 1.0);
-        let progress_line = build_cli_progress_line(progress_ratio);
-        let terminal_line = format!(
-            "{} | {}/{} files | {}",
-            relative.display(),
-            processed_files,
-            total_files,
-            speed_text
-        );
-
-        update_ui(&ui_weak, move |ui| {
-            ui.set_status_text(progress_text.into());
-            ui.set_speed_text(speed_text.into());
-            ui.set_eta_text(eta_text.into());
-            ui.set_hash_status_text(hash_text.into());
-            ui.set_error_count(error_count_value);
-            ui.set_progress_ratio(progress_ratio);
-            ui.set_progress_line_text(progress_line.into());
-            ui.set_terminal_line(terminal_line.into());
+                current.load(Ordering::Relaxed) == id
+            });
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app, ui| {
+                    if app.scan_id.load(Ordering::Relaxed) == id {
+                        app.scan_finished(ui, result);
+                    }
+                })
+            });
         });
     }
 
-    let interrupted = cancel_flag.load(Ordering::Relaxed);
-    let done_message = if interrupted {
-        format!(
-            "任务已中断：已处理文件 {} 个，匹配 {}，失败 {}",
-            processed_files, matched_count, mismatch_count
-        )
-    } else {
-        format!(
-            "任务完成：文件 {} 个，匹配 {}，失败 {}",
-            total_files, matched_count, mismatch_count
-        )
-    };
-    let elapsed = start.elapsed();
-    let report_output_dir = source_root.join(".guardiancopy-reports");
-    let report_input = AuditReportInput {
-        source_root: source_root.clone(),
-        target_roots: target_roots.clone(),
-        total_source_files: total_files,
-        total_target_jobs: all_outcomes.len(),
-        succeeded_jobs: matched_count,
-        failed_jobs: mismatch_count,
-        bytes_processed: processed_bytes,
-        elapsed,
-        outcomes: all_outcomes,
-    };
-    let report_result = write_audit_report(&report_output_dir, &report_input);
-    update_ui(&ui_weak, move |ui| {
-        let final_message = match report_result {
-            Ok(paths) => format!(
-                "{done_message}，报告已导出: {} / {}",
-                paths.markdown.display(),
-                paths.text.display()
-            ),
-            Err(err) => format!("{done_message}，报告导出失败: {err}"),
+    fn scan_finished(&mut self, ui: &MainWindow, result: std::io::Result<Option<Vec<SourceFile>>>) {
+        ui.set_scanning(false);
+        let files = match result {
+            Ok(Some(files)) => files,
+            Ok(None) => return,
+            Err(err) => {
+                ui.set_source_summary(format!("扫描失败：{err}").into());
+                self.refresh_hint(ui);
+                return;
+            }
         };
-        ui.set_status_text(final_message.into());
-        ui.set_eta_text("0s".into());
-        ui.set_progress_ratio(1.0);
-        ui.set_progress_line_text(build_cli_progress_line(1.0).into());
-        ui.set_terminal_line(if interrupted {
-            "任务已中断并保存审计报告".into()
-        } else {
-            "任务执行完成，审计报告已生成".into()
+        let total: u64 = files.iter().map(|f| f.bytes).sum();
+        ui.set_source_summary(format!("{} 个文件，{}", files.len(), bytes_text(total)).into());
+        ui.set_kinds(ModelRc::new(VecModel::from(kind_items(&files, total))));
+        self.files = Some(Arc::new(files));
+        self.reset_progress(ui);
+        self.rebuild_targets();
+        self.refresh_hint(ui);
+    }
+
+    fn add_target(&mut self, ui: &MainWindow, path: PathBuf) {
+        if !self.running() && !self.target_roots.contains(&path) {
+            self.target_roots.push(path);
+            self.rebuild_targets();
+            self.refresh_hint(ui);
+        }
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.files.iter().flat_map(|files| files.iter()).map(|f| f.bytes).sum()
+    }
+
+    fn rebuild_targets(&mut self) {
+        let need = self.total_bytes();
+        let items: Vec<TargetItem> = self
+            .target_roots
+            .iter()
+            .map(|root| {
+                let space = disk_space(root);
+                let mut item = TargetItem {
+                    name: folder_name(root).into(),
+                    path: root.display().to_string().into(),
+                    ..Default::default()
+                };
+                match space {
+                    Some((_, available)) => {
+                        item.space = format!("可用 {}", bytes_text(available)).into();
+                        if need > available {
+                            let missing = bytes_text(need - available);
+                            item.warning = format!("空间可能不足，还差 {missing}").into();
+                        }
+                    }
+                    None => item.warning = "目标无法访问，请检查硬盘是否已连接".into(),
+                }
+                if self.source.as_ref().is_some_and(|s| target_inside_source(s, root)) {
+                    item.warning = "目标在数据源里面，不能使用".into();
+                }
+                item
+            })
+            .collect();
+        self.target_model.set_vec(items);
+    }
+
+    /// Shows what is still missing before a task can start.
+    fn refresh_hint(&self, ui: &MainWindow) {
+        let inside = |s: &PathBuf| self.target_roots.iter().any(|t| target_inside_source(s, t));
+        let (ready, hint) = match (&self.source, &self.files) {
+            (None, _) => (false, "先选择数据源".to_string()),
+            (Some(_), None) if ui.get_scanning() => (false, "正在扫描数据源".to_string()),
+            (Some(_), None) => (false, "数据源扫描失败，请重新选择".to_string()),
+            (Some(_), Some(files)) if files.is_empty() => (false, "数据源里没有文件".to_string()),
+            _ if self.target_roots.is_empty() => (false, "再添加至少一个拷贝目标".to_string()),
+            (Some(source), _) if inside(source) => (false, "目标不能在数据源里面".to_string()),
+            (_, Some(files)) => {
+                (true, format!("{} 个文件，写入 {} 个目标", files.len(), self.target_roots.len()))
+            }
+        };
+        ui.set_can_start(ready);
+        ui.set_hint(hint.into());
+    }
+
+    fn reset_samples(&self) {
+        self.sample_model.set_vec(vec![Sample::default(); CHART_SAMPLES]);
+    }
+
+    /// Puts the dashboard back to "nothing copied yet" for the current file list.
+    fn reset_progress(&self, ui: &MainWindow) {
+        ui.set_stage(0);
+        ui.set_stage_text("待命".into());
+        ui.set_written(0.0);
+        ui.set_verified(0.0);
+        ui.set_failed_ratio(0.0);
+        ui.set_percent("0.0%".into());
+        ui.set_write_speed("--".into());
+        ui.set_verify_speed("--".into());
+        ui.set_peak_text("".into());
+        ui.set_eta("--".into());
+        ui.set_elapsed(clock_text(Duration::ZERO).into());
+        ui.set_data_text("--".into());
+        ui.set_files_text("--".into());
+        ui.set_failed_count(0);
+        ui.set_report_path("".into());
+        ui.set_files_y(0.0);
+        self.log_model.set_vec(Vec::new());
+        self.reset_samples();
+
+        let Some(files) = &self.files else { return };
+        let rows: Vec<FileRow> = files
+            .iter()
+            .map(|f| FileRow {
+                name: folder_name(&f.relative).into(),
+                folder: f.relative.parent().map(|p| p.display().to_string()).unwrap_or_default().into(),
+                size: bytes_text(f.bytes).into(),
+                kind: extension(&f.relative).into(),
+                ..Default::default()
+            })
+            .collect();
+        self.file_model.set_vec(rows);
+        let cells = files.len().min(MAX_CELLS);
+        self.cell_model.set_vec(vec![Cell::default(); cells]);
+        ui.set_matrix_note(match files.len() {
+            0 => "".into(),
+            n if n > cells => format!("每格约 {} 个文件", n.div_ceil(cells)).into(),
+            _ => "每格 1 个文件".into(),
         });
-        ui.set_is_copying(false);
-    });
-}
+    }
 
-fn collect_files_recursively(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    fn start(&mut self, ui: &MainWindow) {
+        self.refresh_hint(ui);
+        let (Some(source), Some(files)) = (self.source.clone(), self.files.clone()) else { return };
+        if self.running() || !ui.get_can_start() {
+            return;
+        }
+        let session = Arc::new(Session::new(source, self.target_roots.clone(), Arc::clone(&files)));
+        self.reset_progress(ui);
+        self.rebuild_targets();
+        ui.set_stage(1);
+        ui.set_stage_text("拷贝中".into());
+        self.push_log(Duration::ZERO, 0, format!("开始：{} 个文件，{}", files.len(), bytes_text(session.total_bytes)));
+        self.run = Some(Run {
+            session: Arc::clone(&session),
+            next_unsettled: 0,
+            history: vec![(Instant::now(), 0, 0)],
+            speeds: Vec::new(),
+        });
+        std::thread::spawn(move || session.run());
+    }
 
-    while let Some(current) = stack.pop() {
-        for entry in fs::read_dir(current)? {
-            let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                stack.push(path);
-            } else if file_type.is_file() {
-                files.push(path);
+    fn push_log(&self, at: Duration, level: i32, text: String) {
+        self.log_model.insert(0, LogRow { time: clock_text(at).into(), text: text.into(), level });
+    }
+
+    /// Copies the live counters to the screen.
+    fn poll(&mut self, ui: &MainWindow) {
+        let Some(mut run) = self.run.take() else { return };
+        let session = Arc::clone(&run.session);
+        // Read this first: once it is set, the counters below are final.
+        let finish = session.finish();
+
+        for Event { level, text, at } in session.take_events() {
+            let level = match level {
+                Level::Good => 1,
+                Level::Bad => 2,
+                Level::Note => 3,
+            };
+            self.push_log(at, level, text);
+        }
+        self.show_files(ui, &mut run, finish.is_some());
+        self.show_targets(&session);
+        self.show_totals(ui, &session);
+        self.show_speed(ui, &mut run);
+
+        match finish {
+            Some(finish) => self.show_finish(ui, &session, finish),
+            None => self.run = Some(run),
+        }
+    }
+
+    fn show_files(&self, ui: &MainWindow, run: &mut Run, finished: bool) {
+        let session = &run.session;
+        let count = session.files.len();
+        while run.next_unsettled < count {
+            let index = run.next_unsettled;
+            let phase = session.file_phase(index);
+            if phase == Phase::Pending {
+                break;
+            }
+            if let Some(mut row) = self.file_model.row_data(index) {
+                row.phase = phase as i32;
+                let shown = if phase == Phase::Done { 1.0 } else { 0.0 };
+                (row.written, row.verified) = (shown, shown);
+                self.file_model.set_row_data(index, row);
+            }
+            run.next_unsettled += 1;
+            self.show_cell(session, index);
+        }
+
+        let active = session.active_index();
+        if finished || active != run.next_unsettled || active >= count {
+            return;
+        }
+        // The file being copied: average over the targets, "writing" while any target still writes.
+        let size = session.files[active].bytes;
+        let targets = session.targets.len() as f32;
+        // A target that already settled this file has reset its counters, so count it as complete.
+        let mean = |read: fn(&crate::core::progress::TargetProgress) -> u64| {
+            let sum: f32 = session
+                .targets
+                .iter()
+                .map(|t| match t.phase() {
+                    Phase::Writing | Phase::Verifying => ratio(read(t), size),
+                    Phase::Done | Phase::Failed => 1.0,
+                    _ => 0.0,
+                })
+                .sum();
+            sum / targets
+        };
+        let writing = session.targets.iter().any(|t| t.phase() == Phase::Writing);
+        if let Some(mut row) = self.file_model.row_data(active) {
+            row.phase = if writing { Phase::Writing } else { Phase::Verifying } as i32;
+            row.written = mean(|t| t.file_written());
+            row.verified = mean(|t| t.file_verified());
+            let fill = if writing { row.written } else { row.verified };
+            let phase = row.phase;
+            self.file_model.set_row_data(active, row);
+            if count <= MAX_CELLS {
+                self.cell_model.set_row_data(active, Cell { phase, fill: fill.max(0.12) });
+            }
+        }
+        if ui.get_follow() {
+            let row_height = ui.get_row_height();
+            let visible = ui.get_files_visible();
+            let end = (count as f32 * row_height - visible).max(0.0);
+            let top = (active as f32 * row_height - visible / 2.0).clamp(0.0, end);
+            ui.set_files_y(-top);
+        }
+    }
+
+    /// Redraws the matrix cell that file `index` belongs to.
+    fn show_cell(&self, session: &Session, index: usize) {
+        let count = session.files.len();
+        let cells = self.cell_model.row_count();
+        let cell = index * cells / count;
+        let files = (cell * count).div_ceil(cells)..((cell + 1) * count).div_ceil(cells);
+        let size = files.len();
+        let phases: Vec<Phase> = files.map(|i| session.file_phase(i)).collect();
+        let settled = phases.iter().filter(|p| **p != Phase::Pending).count();
+        // One bad file must stay visible even when the cell stands for many.
+        let phase = [Phase::Failed, Phase::Cancelled]
+            .into_iter()
+            .find(|p| phases.contains(p))
+            .unwrap_or(if settled == size { Phase::Done } else { Phase::Writing });
+        let fill = if phase == Phase::Writing { settled as f32 / size as f32 } else { 1.0 };
+        self.cell_model.set_row_data(cell, Cell { phase: phase as i32, fill });
+    }
+
+    fn show_targets(&self, session: &Session) {
+        for (index, target) in session.targets.iter().enumerate() {
+            let Some(old) = self.target_model.row_data(index) else { continue };
+            let mut item = old.clone();
+            item.written = ratio(target.written_overall(), session.total_bytes);
+            item.verified = ratio(target.verified_overall(), session.total_bytes);
+            item.failed_ratio = ratio(target.failed_bytes(), session.total_bytes);
+            // Between files a target only waits for the slower ones; "done" is for the whole task.
+            let settled = target.succeeded() + target.failed() == session.files.len();
+            item.phase = match target.phase() {
+                Phase::Done | Phase::Failed if !settled => Phase::Pending,
+                Phase::Done if target.failed() > 0 => Phase::Failed,
+                phase => phase,
+            } as i32;
+            item.succeeded = target.succeeded() as i32;
+            item.failed = target.failed() as i32;
+            if item != old {
+                self.target_model.set_row_data(index, item);
             }
         }
     }
 
-    files.sort();
-    Ok(files)
-}
+    fn show_totals(&self, ui: &MainWindow, session: &Session) {
+        let targets = session.targets.len() as u64;
+        let sum = |read: fn(&crate::core::progress::TargetProgress) -> u64| -> u64 {
+            session.targets.iter().map(|t| read(t)).sum()
+        };
+        let all = session.total_bytes * targets;
+        let (written, verified) = (sum(|t| t.written_overall()), sum(|t| t.verified_overall()));
+        let failed = sum(|t| t.failed_bytes());
+        ui.set_written(ratio(written, all));
+        ui.set_verified(ratio(verified, all));
+        ui.set_failed_ratio(ratio(failed, all));
+        // Share of the work that is dealt with, failures included.
+        let overall = ratio(written + verified + 2 * failed, 2 * all);
+        ui.set_percent(percent_text(overall).into());
+        ui.set_data_text(pair_text(written, all).into());
 
-fn update_ui(ui_weak: &slint::Weak<MainWindow>, f: impl FnOnce(&MainWindow) + Send + 'static) {
-    let weak = ui_weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = weak.upgrade() {
-            f(&ui);
+        let count = session.files.len();
+        let done = (0..count).filter(|i| session.file_phase(*i) == Phase::Done).count();
+        ui.set_files_text(format!("{done} / {count}").into());
+        ui.set_failed_count(session.targets.iter().map(|t| t.failed() as i32).sum());
+
+        let elapsed = session.started.elapsed();
+        ui.set_elapsed(clock_text(elapsed).into());
+        if overall > 0.005 && elapsed.as_secs() >= 2 {
+            let left = elapsed.as_secs_f64() * f64::from(1.0 - overall) / f64::from(overall);
+            ui.set_eta(clock_text(Duration::from_secs_f64(left)).into());
         }
-    });
+    }
+
+    fn show_speed(&self, ui: &MainWindow, run: &mut Run) {
+        let now = Instant::now();
+        let &(then, _, _) = run.history.last().expect("history starts with one entry");
+        if now - then < SAMPLE_EVERY {
+            return;
+        }
+        let written = run.session.targets.iter().map(|t| t.total_written()).sum::<u64>();
+        let verified = run.session.targets.iter().map(|t| t.total_verified()).sum::<u64>();
+        let rate = |from: &(Instant, u64, u64)| {
+            let secs = (now - from.0).as_secs_f64();
+            ((written - from.1) as f64 / secs, (verified - from.2) as f64 / secs)
+        };
+        run.speeds.push(rate(run.history.last().unwrap()));
+        let window = run.history.len().saturating_sub(SPEED_WINDOW);
+        let (write_speed, verify_speed) = rate(&run.history[window]);
+        run.history.push((now, written, verified));
+        ui.set_write_speed(speed_text(write_speed).into());
+        ui.set_verify_speed(speed_text(verify_speed).into());
+
+        // Both halves share one scale, so their heights can be compared.
+        let shown = &run.speeds[run.speeds.len().saturating_sub(CHART_SAMPLES)..];
+        let peak = shown.iter().map(|(w, v)| w.max(*v)).fold(1.0, f64::max);
+        ui.set_peak_text(format!("峰值 {}", speed_text(peak)).into());
+        let offset = CHART_SAMPLES - shown.len();
+        for (i, (w, v)) in shown.iter().enumerate() {
+            let sample = Sample { written: (w / peak) as f32, verified: (v / peak) as f32 };
+            self.sample_model.set_row_data(offset + i, sample);
+        }
+    }
+
+    fn show_finish(&self, ui: &MainWindow, session: &Session, finish: Finish) {
+        let failed = ui.get_failed_count();
+        let (stage, text) = match (finish.interrupted, failed) {
+            (true, _) => (5, "已中断"),
+            (false, 0) => (3, "全部校验通过"),
+            (false, _) => (4, "完成，有失败"),
+        };
+        ui.set_stage(stage);
+        ui.set_stage_text(text.into());
+        ui.set_eta("--".into());
+        ui.set_elapsed(clock_text(finish.elapsed).into());
+        // The live speed means nothing any more; show the average of the whole task.
+        let secs = finish.elapsed.as_secs_f64().max(0.001);
+        let total = |read: fn(&crate::core::progress::TargetProgress) -> u64| {
+            session.targets.iter().map(|t| read(t)).sum::<u64>() as f64 / secs
+        };
+        ui.set_write_speed(speed_text(total(|t| t.total_written())).into());
+        ui.set_verify_speed(speed_text(total(|t| t.total_verified())).into());
+        self.push_log(finish.elapsed, if stage == 3 { 1 } else { 2 }, format!("{text}，用时 {}", clock_text(finish.elapsed)));
+        match finish.report {
+            Ok(path) => {
+                self.push_log(finish.elapsed, 0, format!("报告：{}", path.display()));
+                ui.set_report_path(path.display().to_string().into());
+            }
+            Err(err) => self.push_log(finish.elapsed, 2, format!("报告导出失败：{err}")),
+        }
+        ui.set_hint(
+            match stage {
+                3 => {
+                    let mut text = format!("{} 个文件全部校验通过", session.files.len());
+                    if finish.already_there > 0 {
+                        text += &format!("，{} 份目标里已有", finish.already_there);
+                    }
+                    if finish.renamed > 0 {
+                        text += &format!("，{} 份因重名改名保存", finish.renamed);
+                    }
+                    text
+                }
+                4 => format!("{failed} 项失败，详情见任务日志"),
+                _ => "任务已中断，再次开始会跳过已拷好的文件".to_string(),
+            }
+            .into(),
+        );
+    }
 }
 
-fn human_readable_bytes(bytes: u64) -> String {
+fn ratio(part: u64, whole: u64) -> f32 {
+    if whole == 0 {
+        return 0.0;
+    }
+    (part as f64 / whole as f64).min(1.0) as f32
+}
+
+fn folder_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+fn extension(path: &Path) -> String {
+    path.extension().map_or_else(|| "--".into(), |e| e.to_string_lossy().to_uppercase())
+}
+
+fn kind_items(files: &[SourceFile], total: u64) -> Vec<KindItem> {
+    const KINDS: [(&str, &[&str]); 3] = [
+        ("RAW 照片", &["NEF", "NRW", "CR2", "CR3", "ARW", "DNG", "RAF", "ORF", "RW2", "PEF", "3FR", "FFF", "IIQ"]),
+        ("照片", &["JPG", "JPEG", "HEIC", "HIF", "PNG", "TIF", "TIFF"]),
+        ("视频", &["MP4", "MOV", "MXF", "AVI", "MTS", "BRAW", "R3D", "INSV", "360"]),
+    ];
+    let mut sums = [(0_usize, 0_u64); 4];
+    for file in files {
+        let ext = extension(&file.relative);
+        let kind = KINDS.iter().position(|(_, list)| list.contains(&ext.as_str())).unwrap_or(3);
+        sums[kind].0 += 1;
+        sums[kind].1 += file.bytes;
+    }
+    let names = KINDS.iter().map(|k| k.0).chain(["其他"]);
+    names
+        .zip(sums)
+        .filter(|(_, (count, _))| *count > 0)
+        .map(|(name, (count, bytes))| KindItem {
+            name: SharedString::from(name),
+            detail: format!("{count} · {}", bytes_text(bytes)).into(),
+            ratio: ratio(bytes, total),
+        })
+        .collect()
+}
+
+/// Never rounds up to 100% while something is still left to do.
+fn percent_text(ratio: f32) -> String {
+    format!("{:.1}%", (f64::from(ratio) * 1000.0).floor() / 10.0)
+}
+
+/// Decimal units, like Finder and the capacity printed on memory cards.
+fn bytes_text(bytes: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
-    let mut unit = 0usize;
-    while value >= 1024.0 && unit < units.len() - 1 {
-        value /= 1024.0;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < units.len() - 1 {
+        value /= 1000.0;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{} {}", bytes, units[unit])
-    } else {
-        format!("{value:.2} {}", units[unit])
+    let digits = if unit == 0 || value >= 100.0 { 0 } else if value >= 10.0 { 1 } else { 2 };
+    format!("{value:.digits$} {}", units[unit])
+}
+
+/// "1.27 / 2.90 GB"; the first unit is dropped when both are the same.
+fn pair_text(part: u64, whole: u64) -> String {
+    let (part, whole) = (bytes_text(part), bytes_text(whole));
+    match (part.split_once(' '), whole.split_once(' ')) {
+        (Some((value, a)), Some((_, b))) if a == b => format!("{value} / {whole}"),
+        _ => format!("{part} / {whole}"),
     }
 }
 
-fn human_readable_duration(seconds: u64) -> String {
-    if seconds < 60 {
-        return format!("{seconds}s");
-    }
-    let minutes = seconds / 60;
-    let remain_seconds = seconds % 60;
-    if minutes < 60 {
-        return format!("{minutes}m {remain_seconds}s");
-    }
-    let hours = minutes / 60;
-    let remain_minutes = minutes % 60;
-    format!("{hours}h {remain_minutes}m")
+fn speed_text(bytes_per_second: f64) -> String {
+    format!("{}/s", bytes_text(bytes_per_second as u64))
 }
 
-fn build_cli_progress_line(ratio: f32) -> String {
-    let clamped = ratio.clamp(0.0, 1.0);
-    let total = 30usize;
-    let filled = (clamped * total as f32).round() as usize;
-    let bar = format!(
-        "{}{}",
-        "#".repeat(filled.min(total)),
-        "-".repeat(total.saturating_sub(filled.min(total)))
-    );
-    format!("[{bar}] {:>6.2}%", clamped * 100.0)
+fn clock_text(time: Duration) -> String {
+    let secs = time.as_secs();
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_values_for_the_dashboard() {
+        assert_eq!(bytes_text(999), "999 B");
+        assert_eq!(bytes_text(48_200_000), "48.2 MB");
+        assert_eq!(bytes_text(108_840_000_000), "109 GB");
+        assert_eq!(pair_text(1_270_000_000, 2_900_000_000), "1.27 / 2.90 GB");
+        assert_eq!(pair_text(51_400_000, 2_900_000_000), "51.4 MB / 2.90 GB");
+        assert_eq!(percent_text(0.9999), "99.9%");
+        assert_eq!(percent_text(1.0), "100.0%");
+        assert_eq!(clock_text(Duration::from_secs(3725)), "01:02:05");
+    }
 }

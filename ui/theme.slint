@@ -1,0 +1,34 @@
+export global Theme {
+    out property <color> bg: #060a11;
+    out property <color> panel: #0b121d;
+    out property <color> raised: #111b2a;
+    out property <color> line: #1a2738;
+    out property <color> track: #162233;
+    out property <color> text: #e8f0fa;
+    out property <color> dim: #8ea1b8;
+    out property <color> faint: #64778f;
+    out property <color> write: #22d3ee;
+    out property <color> verify: #8f7dff;
+    out property <color> good: #34d399;
+    out property <color> bad: #ff6272;
+    out property <color> warn: #fbbf24;
+    out property <string> mono: "Menlo";
+
+    // Phase numbers match core::progress::Phase.
+    public pure function phase-color(phase: int) -> color {
+        phase == 1 ? self.write
+            : phase == 2 ? self.verify
+            : phase == 3 ? self.good
+            : phase == 4 ? self.bad
+            : phase == 5 ? self.warn
+            : self.faint
+    }
+    public pure function phase-label(phase: int) -> string {
+        phase == 1 ? "写入中"
+            : phase == 2 ? "校验中"
+            : phase == 3 ? "已校验"
+            : phase == 4 ? "失败"
+            : phase == 5 ? "已中断"
+            : "等待"
+    }
+}
