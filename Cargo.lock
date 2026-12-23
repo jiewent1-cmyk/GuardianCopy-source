@@ -2768,13 +2768,15 @@ dependencies = [
 
 [[package]]
 name = "memory-copy-tool"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "filetime",
  "libc",
  "rfd",
  "rustix 1.1.4",
+ "serde",
+ "serde_json",
  "slint",
  "slint-build",
 ]

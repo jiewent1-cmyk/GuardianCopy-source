@@ -20,6 +20,8 @@ pub struct AuditReportInput {
     pub unfinished_files: usize,
     /// Places in the source that could not be read, with the reason.
     pub unreadable: Vec<String>,
+    /// Whether the card may be formatted, and why.
+    pub conclusion: String,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +53,8 @@ pub fn write_audit_report(
 fn build_markdown(input: &AuditReportInput) -> String {
     let mut out = String::new();
     let _ = writeln!(&mut out, "# GuardianCopy 审计报告");
+    let _ = writeln!(&mut out);
+    let _ = writeln!(&mut out, "**结论: {}**", input.conclusion);
     let _ = writeln!(&mut out);
     let _ = writeln!(&mut out, "## 任务摘要");
     let _ = writeln!(&mut out, "- 源目录: `{}`", input.source_root.display());
@@ -103,6 +107,7 @@ fn build_text(input: &AuditReportInput) -> String {
     let mut out = String::new();
     let _ = writeln!(&mut out, "GuardianCopy 审计报告");
     let _ = writeln!(&mut out, "======================");
+    let _ = writeln!(&mut out, "结论: {}", input.conclusion);
     let _ = writeln!(&mut out, "源目录: {}", input.source_root.display());
     let _ = writeln!(
         &mut out,
@@ -239,10 +244,11 @@ mod tests {
             outcomes: vec![outcome],
             unfinished_files: 1,
             unreadable: vec!["DCIM/locked".to_string()],
+            conclusion: "先别格式化 CARD".to_string(),
         };
 
         let paths = write_audit_report(&output_dir, &input).unwrap();
         assert!(std::fs::read_to_string(&paths.markdown).unwrap().contains("DCIM/locked"));
-        assert!(paths.text.exists());
+        assert!(std::fs::read_to_string(&paths.text).unwrap().contains("先别格式化 CARD"));
     }
 }

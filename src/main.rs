@@ -11,9 +11,11 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, Vec
 mod core;
 mod session;
 
+use crate::core::history::{self, Record};
 use crate::core::progress::Phase;
-use crate::core::volumes::{disk_space, list_volumes, mounted_names, shortfalls, space_need, Volume};
-use session::{scan, target_inside_source, Event, Finish, Level, Scan, Session, SourceFile};
+use crate::core::verdict::Safety;
+use crate::core::volumes::{disk_space, list_volumes, mounted_names, shortfalls, space_need, Mount, Volume};
+use session::{looks_unchanged, scan, target_inside_source, Event, Finish, Level, Scan, Session, SourceFile};
 
 slint::include_modules!();
 
@@ -28,6 +30,10 @@ const SPEED_WINDOW: usize = 6;
 struct App {
     ui: slint::Weak<MainWindow>,
     source: Option<PathBuf>,
+    /// The volume the file list was read from.
+    source_mount: Option<Mount>,
+    /// That volume has been unplugged or ejected since.
+    source_gone: bool,
     /// `None` while scanning or when the scan failed.
     files: Option<Arc<Vec<SourceFile>>>,
     /// Places in the source that the scan could not read.
@@ -76,6 +82,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let app = App {
         ui: ui.as_weak(),
         source: None,
+        source_mount: None,
+        source_gone: false,
         files: None,
         unreadable: Vec::new(),
         target_roots: Vec::new(),
@@ -142,6 +150,11 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
 
+    ui.on_open_history(show_history);
+    ui.on_open_path(|path| {
+        let _ = std::process::Command::new("open").arg(path.as_str()).spawn();
+    });
+
     load_volumes();
     let volume_timer = Timer::default();
     volume_timer.start(TimerMode::Repeated, Duration::from_secs(3), watch_mounts);
@@ -169,6 +182,9 @@ fn dev_autorun() -> Timer {
         }
     });
     let mut start = args.iter().any(|a| a == "--start");
+    if args.iter().any(|a| a == "--history") {
+        show_history();
+    }
     let cancel = values("--cancel-after").first().and_then(|v| v.parse().ok());
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
@@ -188,6 +204,67 @@ fn dev_autorun() -> Timer {
     timer
 }
 
+fn history_path() -> Option<PathBuf> {
+    // Screenshots must not end up in the real history.
+    #[cfg(feature = "devtools")]
+    if let Some(path) = std::env::var_os("GUARDIANCOPY_HISTORY") {
+        return Some(path.into());
+    }
+    history::default_path()
+}
+
+fn show_history() {
+    std::thread::spawn(|| {
+        let loaded = history_path().map_or(Ok(Vec::new()), |path| history::load(&path));
+        let (records, note) = match loaded {
+            Ok(records) if records.is_empty() => (records, "还没有记录。每次拷贝结束后会自动记下。".to_string()),
+            Ok(records) => {
+                let note = format!("共 {} 次", records.len());
+                (records, note)
+            }
+            Err(err) => (Vec::new(), format!("记录读取失败：{err}")),
+        };
+        // Reports on drives that are not connected cannot be opened.
+        let rows: Vec<HistoryRow> = records.iter().map(history_row).collect();
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|_, ui| {
+                ui.set_history(ModelRc::new(VecModel::from(rows)));
+                ui.set_history_note(note.into());
+                ui.set_history_shown(true);
+            })
+        });
+    });
+}
+
+fn history_row(record: &Record) -> HistoryRow {
+    let targets: Vec<String> = record.targets.iter().map(|t| folder_name(t)).collect();
+    let result = match record.safety {
+        Safety::Safe => "两块盘以上，已校验".to_string(),
+        Safety::OneDisk => "已校验，只有一份备份".to_string(),
+        Safety::FolderOnly => "已校验，只拷了文件夹".to_string(),
+        Safety::Unsafe => format!("不完整：{}", record.detail),
+    };
+    let report = record.report.as_ref().filter(|path| path.exists());
+    HistoryRow {
+        time: history::local_time(record.ended).into(),
+        name: record.source.as_str().into(),
+        detail: format!("{} 个文件，{}", record.files, bytes_text(record.bytes)).into(),
+        targets: targets.join("、").into(),
+        result: result.into(),
+        level: safety_level(record.safety),
+        report: report.map(|path| path.display().to_string()).unwrap_or_default().into(),
+    }
+}
+
+/// Matches `level-color` in the window.
+fn safety_level(safety: Safety) -> i32 {
+    match safety {
+        Safety::Safe => 1,
+        Safety::OneDisk | Safety::FolderOnly => 2,
+        Safety::Unsafe => 3,
+    }
+}
+
 /// Looks at the mounted volumes off the UI thread: a sleeping disk can take seconds to answer.
 fn load_volumes() {
     std::thread::spawn(|| {
@@ -199,13 +276,26 @@ fn load_volumes() {
 /// Reloads the list when something was mounted or ejected. Only reads the names in /Volumes,
 /// so idle external disks are left alone.
 fn watch_mounts() {
-    std::thread::spawn(|| {
+    let mut source = None;
+    with_app(|app, _| {
+        if !app.running() {
+            let files = app.files.clone().unwrap_or_default();
+            source = app.source.clone().map(|path| (app.scan_id.load(Ordering::Relaxed), path, files));
+        }
+    });
+    std::thread::spawn(move || {
         let names = mounted_names();
+        let source = source.map(|(id, path, files)| (id, Mount::of(&path), looks_unchanged(&path, &files)));
         let _ = slint::invoke_from_event_loop(move || {
             let mut changed = false;
             with_app(|app, ui| {
                 changed = app.mounts != names;
                 app.mounts = names;
+                if let Some((id, mount, same)) = source {
+                    if !app.running() && app.scan_id.load(Ordering::Relaxed) == id {
+                        app.source_seen(ui, mount, same);
+                    }
+                }
                 // Space may have been freed, or a missing drive connected.
                 let blocked = |s: &Vec<Result<u64, String>>| s.iter().any(|t| *t != Ok(0));
                 if !app.running() && app.space.as_ref().is_some_and(blocked) {
@@ -242,6 +332,23 @@ impl App {
         self.volumes = volumes;
     }
 
+    /// Cameras give all their cards the same name, and a card may come back with new photos on it.
+    /// Both need a new file list.
+    fn source_seen(&mut self, ui: &MainWindow, mount: Option<Mount>, same_files: bool) {
+        if mount.is_none() {
+            if !self.source_gone {
+                self.source_gone = true;
+                self.refresh_hint(ui);
+            }
+        } else if self.source_gone || mount != self.source_mount || !same_files {
+            if let Some(path) = self.source.clone() {
+                self.select_source(ui, path);
+                // The name in the list may be the same, but its free space is not.
+                load_volumes();
+            }
+        }
+    }
+
     fn select_source(&mut self, ui: &MainWindow, path: PathBuf) {
         if self.running() {
             return;
@@ -250,6 +357,8 @@ impl App {
         ui.set_source_name(folder_name(&path).into());
         ui.set_source_summary("正在扫描…".into());
         ui.set_scanning(true);
+        self.source_mount = Mount::of(&path);
+        self.source_gone = false;
         self.source = Some(path.clone());
         self.files = None;
         self.file_model.set_vec(Vec::new());
@@ -316,7 +425,20 @@ impl App {
         for place in &self.unreadable {
             self.push_log(Duration::ZERO, 2, format!("读不了，不会拷贝：{place}"));
         }
+        self.show_last_copy();
         self.check_space(ui);
+    }
+
+    /// Tells when this very card was copied before.
+    fn show_last_copy(&self) {
+        let (Some(source), Some(mount), Some(files)) = (&self.source, &self.source_mount, &self.files) else { return };
+        let Some(first) = files.first().filter(|_| mount.point() == source).map(SourceFile::fingerprint) else { return };
+        let records = history_path().and_then(|path| history::load(&path).ok()).unwrap_or_default();
+        if let Some(last) = records.iter().find(|r| r.first_file.as_ref() == Some(&first)) {
+            let time = history::local_time(last.ended);
+            let text = format!("这张卡 {time} 拷过，当时 {} 个文件，现在 {} 个", last.files, files.len());
+            self.push_log(Duration::ZERO, 3, text);
+        }
     }
 
     fn add_target(&mut self, ui: &MainWindow, path: PathBuf) {
@@ -400,6 +522,7 @@ impl App {
         let inside = |s: &PathBuf| self.target_roots.iter().any(|t| target_inside_source(s, t));
         let (ready, hint) = match (&self.source, &self.files) {
             (None, _) => (false, "先选择数据源".to_string()),
+            _ if self.source_gone => (false, "数据源已断开，重新接上后会自动扫描".to_string()),
             (Some(_), None) if ui.get_scanning() => (false, "正在扫描数据源".to_string()),
             (Some(_), None) => (false, "数据源扫描失败，请重新选择".to_string()),
             (Some(_), Some(files)) if files.is_empty() => (false, "数据源里没有文件".to_string()),
@@ -439,6 +562,7 @@ impl App {
         ui.set_files_text("--".into());
         ui.set_failed_count(0);
         ui.set_report_path("".into());
+        ui.set_verdict_level(0);
         ui.set_files_y(0.0);
         self.log_model.set_vec(Vec::new());
         self.reset_samples();
@@ -470,7 +594,16 @@ impl App {
         if self.running() || !ui.get_can_start() {
             return;
         }
-        let session = Arc::new(Session::new(source, self.target_roots.clone(), Arc::clone(&files), self.unreadable.clone()));
+        // The card may have been swapped a moment ago.
+        let mount = Mount::of(&source);
+        let same = looks_unchanged(&source, &files);
+        if mount.is_none() || mount != self.source_mount || !same {
+            self.source_seen(ui, mount, same);
+            return;
+        }
+        let mut session = Session::new(source, self.target_roots.clone(), Arc::clone(&files), self.unreadable.clone());
+        session.history = history_path();
+        let session = Arc::new(session);
         self.reset_progress(ui);
         self.rebuild_targets();
         ui.set_stage(1);
@@ -701,6 +834,9 @@ impl App {
         };
         ui.set_stage(stage);
         ui.set_stage_text(text.into());
+        ui.set_verdict_level(safety_level(finish.verdict.safety));
+        ui.set_verdict_title(finish.verdict.title.as_str().into());
+        ui.set_verdict_detail(finish.verdict.detail.as_str().into());
         ui.set_eta("--".into());
         ui.set_elapsed(clock_text(finish.elapsed).into());
         // The live speed means nothing any more; show the average of the whole task.

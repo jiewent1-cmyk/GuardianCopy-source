@@ -12,6 +12,9 @@ export struct FileRow {
     phase: int, written: float, verified: float,
 }
 export struct KindItem { name: string, detail: string, ratio: float }
+export struct HistoryRow {
+    time: string, name: string, detail: string, targets: string, result: string, level: int, report: string,
+}
 export struct LogRow { time: string, text: string, level: int }
 export struct Cell { phase: int, fill: float }
 export struct Sample { written: float, verified: float }
@@ -86,6 +89,22 @@ export component MainWindow inherits Window {
     callback start-copy();
     callback cancel-copy();
     callback open-report();
+    callback open-history();
+    callback open-path(string);
+
+    // The answer after a task: 0 none, 1 safe to format, 2 with reservations, 3 not safe
+    in property <int> verdict-level;
+    in property <string> verdict-title;
+    in property <string> verdict-detail;
+    property <color> verdict-tone: root.level-color(root.verdict-level);
+
+    in property <[HistoryRow]> history;
+    in property <string> history-note;
+    in-out property <bool> history-shown;
+
+    pure function level-color(level: int) -> color {
+        level == 1 ? Theme.good : level == 2 ? Theme.warn : level == 3 ? Theme.bad : Theme.dim
+    }
 
     property <bool> busy: root.stage == 1 || root.stage == 2 || root.stage == 6;
     property <color> stage-tone: root.stage == 1 ? Theme.write
@@ -107,6 +126,11 @@ export component MainWindow inherits Window {
                 Text { text: "GuardianCopy"; font-size: 16px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
                 Text { text: "卫士拷贝 " + root.version-text; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 100; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Btn { text: "拷卡记录"; clicked => { root.open-history(); } }
+                }
                 VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
@@ -474,6 +498,18 @@ export component MainWindow inherits Window {
                 }
                 VerticalLayout {
                     spacing: 8px;
+                    if root.verdict-level != 0 : Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: root.verdict-tone;
+                        background: root.verdict-tone.with-alpha(12%);
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 5px;
+                            Text { text: root.verdict-title; font-size: 15px; font-weight: 700; color: root.verdict-tone; wrap: word-wrap; }
+                            Text { text: root.verdict-detail; font-size: 12px; color: Theme.text; wrap: word-wrap; }
+                        }
+                    }
                     Text { text: root.hint; font-size: 12px; color: Theme.dim; wrap: word-wrap; horizontal-alignment: center; }
                     if !root.busy : Btn {
                         height: 42px;
@@ -488,6 +524,54 @@ export component MainWindow inherits Window {
                         tone: Theme.bad;
                         enabled: root.stage == 1 || root.stage == 6;
                         clicked => { root.cancel-copy(); }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.history-shown : Rectangle {
+        background: Theme.bg.with-alpha(80%);
+        // Clicking beside the panel closes it.
+        TouchArea { clicked => { root.history-shown = false; } }
+        Panel {
+            width: 980px;
+            height: min(parent.height - 80px, 640px);
+            TouchArea { }
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Caption { text: "拷卡记录"; font-size: 15px; }
+                    Text { text: root.history-note; font-size: 12px; color: Theme.dim; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    Btn { text: "关闭"; clicked => { root.history-shown = false; } }
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    for h in root.history : Rectangle {
+                        height: 58px;
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 14px;
+                            spacing: 14px;
+                            Text { width: 118px; text: h.time; font-family: Theme.mono; font-size: 11px; color: Theme.dim; vertical-alignment: center; }
+                            VerticalLayout {
+                                width: 190px;
+                                alignment: center;
+                                spacing: 4px;
+                                Text { text: h.name; font-weight: 600; color: Theme.text; overflow: elide; }
+                                Text { text: h.detail; font-size: 11px; color: Theme.dim; overflow: elide; }
+                            }
+                            Text { width: 190px; text: h.targets; font-size: 12px; color: Theme.dim; vertical-alignment: center; overflow: elide; }
+                            Text { text: h.result; font-size: 12px; color: root.level-color(h.level); vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; overflow: elide; }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                Btn { text: "报告"; enabled: h.report != ""; clicked => { root.open-path(h.report); } }
+                            }
+                        }
                     }
                 }
             }

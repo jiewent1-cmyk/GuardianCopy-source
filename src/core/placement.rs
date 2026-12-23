@@ -116,6 +116,7 @@ fn find_spot(
     if let Some(folder) = target.path.parent() {
         std::fs::create_dir_all(folder)?;
     }
+    remove_leftovers(target.path)?;
     let mut number = 1;
     let mut candidate = target.path.to_path_buf();
     while exists(&candidate) {
@@ -129,9 +130,17 @@ fn find_spot(
         number += 1;
         candidate = numbered(target.path, number);
     }
-    // Left over from a crash or a pulled cable.
-    remove_if_there(&part_path(target.path))?;
     Ok(Spot::Free(candidate))
+}
+
+/// Removes what a crash or a pulled cable left of an unfinished copy to `path`.
+pub fn remove_leftovers(path: &Path) -> std::io::Result<()> {
+    let part = part_path(path);
+    remove_if_there(&part)?;
+    // macOS keeps attributes in a second file, which a pulled cable can leave under the old name.
+    let mut companion = OsString::from("._");
+    companion.push(part.file_name().unwrap_or_default());
+    remove_if_there(&part.with_file_name(companion))
 }
 
 fn finish(source: &Metadata, part: &Path, spot: &Path) -> Result<(), PipelineError> {
@@ -252,10 +261,14 @@ mod tests {
         let (source, wanted) = setup("cancel");
         fs::write(&source, b"data").unwrap();
         fs::write(part_path(&wanted), b"stale").unwrap();
+        let name = part_path(&wanted).file_name().unwrap().to_string_lossy().into_owned();
+        let companion = wanted.with_file_name(format!("._{name}"));
+        fs::write(&companion, b"stale").unwrap();
         assert!(matches!(place(&source, &wanted, true), Err(PipelineError::Cancelled)));
         assert!(names(wanted.parent().unwrap()).is_empty());
         assert_eq!(place(&source, &wanted, false).unwrap(), Placed::Copied);
         assert_eq!(names(wanted.parent().unwrap()), ["a.NEF"]);
+        assert!(!companion.exists());
     }
 
     #[test]

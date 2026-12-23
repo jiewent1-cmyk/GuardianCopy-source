@@ -1,6 +1,6 @@
 [package]
 name = "memory-copy-tool"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "GuardianCopy industrial secure memory card copy tool"
 license = "Proprietary"
@@ -12,6 +12,8 @@ rfd = "0.15"
 blake3 = "1"
 filetime = "0.2"
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 rustix = { version = "1", features = ["fs"] }
 
 [features]

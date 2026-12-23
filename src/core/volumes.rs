@@ -54,7 +54,8 @@ pub fn mounted_names() -> Vec<OsString> {
 }
 
 /// The volume a folder lives on, so an unplugged drive can be told from a broken one
-/// and a different card in the same slot is not mistaken for the first.
+/// and most other cards in the same slot from the first. Not all: the UUID of a card comes from
+/// a number its camera chose, so what is on the card has to be compared as well.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
     point: PathBuf,
@@ -81,6 +82,10 @@ impl Mount {
         Some(Self { point, identity })
     }
 
+    pub fn point(&self) -> &Path {
+        &self.point
+    }
+
     #[cfg(test)]
     pub fn unplugged() -> Self {
         Self { point: "/Volumes/not there".into(), identity: Identity::Size(1) }
@@ -90,6 +95,35 @@ impl Mount {
     pub fn is_online(&self) -> bool {
         Self::of(&self.point).as_ref() == Some(self)
     }
+}
+
+/// Names the physical disk (or the server) that holds `path`. Two volumes on one disk are lost together.
+pub fn physical_disk(path: &Path) -> Option<String> {
+    let stat = rustix::fs::statfs(path).ok()?;
+    // SAFETY: the kernel fills in a NUL-terminated name.
+    let device = unsafe { CStr::from_ptr(stat.f_mntfromname.as_ptr()) }.to_string_lossy().into_owned();
+    let Some(partition) = device.strip_prefix("/dev/") else {
+        // "//user@server/share"
+        let server = device.trim_start_matches('/').split('/').next()?;
+        return Some(server.rsplit('@').next().unwrap_or(server).to_lowercase());
+    };
+    // An APFS volume is on a virtual disk of its own; its physical store tells the real one.
+    let info = std::process::Command::new("/usr/sbin/diskutil").args(["info", "-plist", &device]).output();
+    let info = info.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let store = plist_string(&info, "APFSPhysicalStore").or_else(|| plist_string(&info, "ParentWholeDisk"));
+    Some(whole_disk(store.unwrap_or(partition)).to_string())
+}
+
+fn plist_string<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
+    let after = plist.split_once(&format!("<key>{key}</key>"))?.1;
+    after.trim_start().strip_prefix("<string>")?.split_once('<').map(|(value, _)| value)
+}
+
+/// "disk12s3s1" is on "disk12".
+fn whole_disk(partition: &str) -> &str {
+    let digits = partition.strip_prefix("disk").unwrap_or("");
+    let end = digits.find(|c: char| !c.is_ascii_digit()).map_or(partition.len(), |i| i + 4);
+    if digits.is_empty() { partition } else { &partition[..end] }
 }
 
 fn volume_uuid(mount_point: &Path) -> Option<[u8; 16]> {
@@ -155,6 +189,19 @@ pub fn space_need(root: &Path, files: impl Iterator<Item = (PathBuf, u64)>) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volumes_are_traced_to_their_physical_disk() {
+        assert_eq!(whole_disk("disk12s3s1"), "disk12");
+        assert_eq!(whole_disk("disk4"), "disk4");
+        let plist = "<key>APFSPhysicalStores</key><array><dict>\n<key>APFSPhysicalStore</key>\n\t<string>disk0s2</string>";
+        assert_eq!(plist_string(plist, "APFSPhysicalStore"), Some("disk0s2"));
+        assert_eq!(plist_string(plist, "ParentWholeDisk"), None);
+        // The system volume and the data volume are two volumes of one disk.
+        let system = physical_disk(Path::new("/")).unwrap();
+        assert_eq!(physical_disk(&std::env::temp_dir()), Some(system));
+    }
+
 
     #[test]
     fn folders_on_one_volume_share_its_space() {
