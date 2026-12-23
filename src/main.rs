@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -12,10 +13,15 @@ mod core;
 mod session;
 
 use crate::core::history::{self, Record};
+use crate::core::layout::{self, Values};
+use crate::core::manifest::{self, Expected};
 use crate::core::progress::Phase;
+use crate::core::report::bytes_text;
+use crate::core::settings::{self, Preset, Settings};
+use crate::core::source::{is_photo, looks_unchanged, scan, Scan, SourceFile, PHOTOS, RAW_PHOTOS};
 use crate::core::verdict::Safety;
 use crate::core::volumes::{disk_space, list_volumes, mounted_names, shortfalls, space_need, Mount, Volume};
-use session::{looks_unchanged, scan, target_inside_source, Event, Finish, Level, Scan, Session, SourceFile};
+use session::{target_inside_source, Arrangement, Event, Finish, Level, Session};
 
 slint::include_modules!();
 
@@ -23,6 +29,8 @@ const MAX_CELLS: usize = 600;
 const CHART_SAMPLES: usize = 80;
 const POLL: Duration = Duration::from_millis(100);
 const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+/// Slow disks pause for some seconds while they flush, so this must not be short.
+const STALL_AFTER: Duration = Duration::from_secs(30);
 /// Speeds are averaged over this many samples (3 s).
 const SPEED_WINDOW: usize = 6;
 
@@ -47,6 +55,21 @@ struct App {
     scan_id: Arc<AtomicU64>,
     run: Option<Run>,
 
+    settings: Settings,
+    values: Values,
+    /// The card number was not typed in, so it follows the project.
+    card_auto: bool,
+    /// Where each file goes, or why the rules do not work.
+    destinations: Result<Arc<Vec<PathBuf>>, String>,
+    /// Cards to copy after this one.
+    queue: Vec<PathBuf>,
+    /// The next card from the queue starts as soon as it is ready.
+    auto_start: bool,
+    /// What happened to the earlier cards of the queue; stays in the log.
+    earlier: Vec<(i32, String)>,
+    /// The backup shown instead of the targets while and after it is checked.
+    backup: Option<PathBuf>,
+
     volume_model: Rc<VecModel<VolumeItem>>,
     target_model: Rc<VecModel<TargetItem>>,
     file_model: Rc<VecModel<FileRow>>,
@@ -60,6 +83,9 @@ struct Run {
     /// (time, total written, total verified)
     history: Vec<(Instant, u64, u64)>,
     speeds: Vec<(f64, f64)>,
+    /// The last change of the counters, to notice a drive that stopped answering.
+    progress: (Instant, u64),
+    stalled: bool,
 }
 
 thread_local! {
@@ -93,6 +119,14 @@ fn main() -> Result<(), slint::PlatformError> {
         mounts: mounted_names(),
         scan_id: Arc::default(),
         run: None,
+        settings: Settings::default(),
+        values: Values::default(),
+        card_auto: true,
+        destinations: Ok(Arc::default()),
+        queue: Vec::new(),
+        auto_start: false,
+        earlier: Vec::new(),
+        backup: None,
         volume_model: Rc::default(),
         target_model: Rc::default(),
         file_model: Rc::default(),
@@ -109,15 +143,58 @@ fn main() -> Result<(), slint::PlatformError> {
     APP.set(Some(app));
     with_app(|app, ui| {
         app.reset_samples();
+        app.load_settings(ui);
         app.refresh_hint(ui);
     });
 
-    ui.on_pick_volume(|path| with_app(|app, ui| app.select_source(ui, PathBuf::from(path.as_str()))));
+    ui.on_pick_volume(|path| {
+        with_app(|app, ui| {
+            let path = PathBuf::from(path.as_str());
+            if app.running() {
+                app.toggle_queued(path);
+            } else {
+                app.choose_source(ui, path);
+            }
+        })
+    });
     // The dialogs run a nested event loop, so the app state must not be borrowed while they are open.
     ui.on_choose_source(|| {
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            with_app(|app, ui| app.select_source(ui, path));
+            with_app(|app, ui| app.choose_source(ui, path));
         }
+    });
+    ui.on_choose_backup(|| {
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            with_app(|app, ui| app.load_backup(ui, path));
+        }
+    });
+    ui.on_rules_edited(|| with_app(App::rules_edited));
+    ui.on_rules_closed(|| {
+        with_app(|app, ui| {
+            app.save_settings();
+            if !app.running() {
+                app.arrange(ui);
+                app.check_space(ui);
+            }
+        })
+    });
+    ui.on_save_preset(|| with_app(App::save_preset));
+    ui.on_apply_preset(|index| with_app(|app, ui| app.apply_preset(ui, index as usize)));
+    ui.on_delete_preset(|index| {
+        with_app(|app, ui| {
+            if (index as usize) < app.settings.presets.len() {
+                app.settings.presets.remove(index as usize);
+                app.save_settings();
+                app.show_presets(ui);
+            }
+        })
+    });
+    ui.on_eject(|| {
+        with_app(|app, _| {
+            if let Some(path) = app.source.clone() {
+                eject(path);
+            }
+        })
     });
     ui.on_add_target(|| {
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
@@ -128,7 +205,10 @@ fn main() -> Result<(), slint::PlatformError> {
         with_app(|app, ui| {
             let index = index as usize;
             if !app.running() && index < app.target_roots.len() {
-                app.target_roots.remove(index);
+                // The list shows the checked backup, not the targets.
+                if app.backup.take().is_none() {
+                    app.target_roots.remove(index);
+                }
                 app.check_space(ui);
             }
         });
@@ -139,6 +219,8 @@ fn main() -> Result<(), slint::PlatformError> {
         with_app(|app, ui| {
             if let Some(run) = &app.run {
                 run.session.cancel();
+                app.queue.clear();
+                app.show_volumes();
                 ui.set_stage(2);
                 ui.set_stage_text("正在停止".into());
             }
@@ -166,7 +248,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.run()
 }
 
-/// `devtools` builds only: `--source DIR --target DIR... [--start] [--cancel-after MS]` drives the UI for screenshots.
+/// `devtools` builds only: `--source DIR --target DIR... [--start] [--queue DIR] [--cancel-after MS]`,
+/// `--recheck DIR [--cancel-after MS]`, `--preset INDEX`, `--eject-after MS`, `--rules` and `--history`
+/// drive the UI for tests and screenshots.
 #[cfg(feature = "devtools")]
 fn dev_autorun() -> Timer {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -175,17 +259,37 @@ fn dev_autorun() -> Timer {
     };
     with_app(|app, ui| {
         for source in values("--source") {
-            app.select_source(ui, source.into());
+            app.choose_source(ui, source.into());
         }
         for target in values("--target") {
             app.add_target(ui, target.into());
         }
     });
+    if args.iter().any(|a| a == "--rules") {
+        with_app(|_, ui| ui.set_rules_shown(true));
+    }
+    if let Some(backup) = values("--recheck").first() {
+        with_app(|app, ui| app.load_backup(ui, backup.into()));
+    }
+    let queued = values("--queue");
     let mut start = args.iter().any(|a| a == "--start");
     if args.iter().any(|a| a == "--history") {
         show_history();
     }
-    let cancel = values("--cancel-after").first().and_then(|v| v.parse().ok());
+    let cancel: Option<u64> = values("--cancel-after").first().and_then(|v| v.parse().ok());
+    with_app(|app, ui| {
+        if let Some(index) = values("--preset").first().and_then(|v| v.parse().ok()) {
+            app.apply_preset(ui, index);
+        }
+        if let Some(ms) = values("--eject-after").first().and_then(|v| v.parse().ok()) {
+            let ui = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(ms), move || ui.unwrap().invoke_eject());
+        }
+        if let (Some(ms), false) = (cancel, start) {
+            let ui = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(ms), move || ui.unwrap().invoke_cancel_copy());
+        }
+    });
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
         with_app(|app, ui| {
@@ -195,6 +299,9 @@ fn dev_autorun() -> Timer {
             }
             start = false;
             app.start(ui);
+            for path in &queued {
+                app.toggle_queued(path.into());
+            }
             if let Some(ms) = cancel {
                 let ui = ui.as_weak();
                 Timer::single_shot(Duration::from_millis(ms), move || ui.unwrap().invoke_cancel_copy());
@@ -211,6 +318,36 @@ fn history_path() -> Option<PathBuf> {
         return Some(path.into());
     }
     history::default_path()
+}
+
+fn settings_path() -> Option<PathBuf> {
+    history_path().map(|path| path.with_file_name("settings.json"))
+}
+
+/// Ejects the whole card, off the UI thread because macOS may take a while.
+fn eject(volume: PathBuf) {
+    std::thread::spawn(move || {
+        let result = std::process::Command::new("/usr/sbin/diskutil").arg("eject").arg(&volume).output();
+        let name = folder_name(&volume);
+        let (level, text) = match result {
+            Ok(output) if output.status.success() => (1, format!("{name} 已推出，可以拔卡")),
+            Ok(output) => {
+                let reason = String::from_utf8_lossy(&output.stderr);
+                (2, format!("{name} 没能推出，请先不要拔卡：{}", reason.trim()))
+            }
+            Err(err) => (2, format!("{name} 没能推出，请先不要拔卡：{err}")),
+        };
+        let _ = slint::invoke_from_event_loop(move || with_app(|app, _| app.push_log(Duration::ZERO, level, text)));
+    });
+}
+
+/// Shows a system notification. Best effort: the window says the same.
+fn notify(title: &str, text: &str) {
+    const SCRIPT: &str =
+        "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\"\nend run";
+    let mut command = std::process::Command::new("/usr/bin/osascript");
+    command.args(["-e", SCRIPT, title, text]);
+    std::thread::spawn(move || command.output());
 }
 
 fn show_history() {
@@ -239,6 +376,8 @@ fn show_history() {
 fn history_row(record: &Record) -> HistoryRow {
     let targets: Vec<String> = record.targets.iter().map(|t| folder_name(t)).collect();
     let result = match record.safety {
+        Safety::Safe if record.recheck => "复查完好".to_string(),
+        _ if record.recheck => format!("复查有问题：{}", record.detail),
         Safety::Safe => "两块盘以上，已校验".to_string(),
         Safety::OneDisk => "已校验，只有一份备份".to_string(),
         Safety::FolderOnly => "已校验，只拷了文件夹".to_string(),
@@ -318,7 +457,13 @@ impl App {
         if volumes == self.volumes {
             return;
         }
-        let items: Vec<VolumeItem> = volumes
+        self.volumes = volumes;
+        self.show_volumes();
+    }
+
+    fn show_volumes(&self) {
+        let items: Vec<VolumeItem> = self
+            .volumes
             .iter()
             .map(|v| VolumeItem {
                 name: v.name.as_str().into(),
@@ -326,10 +471,259 @@ impl App {
                 detail: format!("可用 {} / 共 {}", bytes_text(v.available), bytes_text(v.total)).into(),
                 used: ratio(v.total.saturating_sub(v.available), v.total),
                 is_card: v.is_card,
+                queue: self.queue.iter().position(|path| *path == v.path).map_or(0, |i| i as i32 + 1),
             })
             .collect();
         self.volume_model.set_vec(items);
-        self.volumes = volumes;
+    }
+
+    /// A choice by the user, as opposed to the next card of the queue.
+    fn choose_source(&mut self, ui: &MainWindow, path: PathBuf) {
+        if !self.running() {
+            self.queue.clear();
+            self.auto_start = false;
+            self.earlier.clear();
+            self.show_volumes();
+            self.select_source(ui, path);
+        }
+    }
+
+    fn toggle_queued(&mut self, path: PathBuf) {
+        if self.source.as_ref() == Some(&path) || self.backup.is_some() {
+            return;
+        }
+        match self.queue.iter().position(|queued| *queued == path) {
+            Some(index) => drop(self.queue.remove(index)),
+            None => self.queue.push(path),
+        }
+        self.show_volumes();
+    }
+
+    /// Goes on with the next card that is still there.
+    fn next_in_queue(&mut self, ui: &MainWindow) {
+        self.auto_start = false;
+        while !self.queue.is_empty() {
+            let path = self.queue.remove(0);
+            if Mount::of(&path).is_some() {
+                self.auto_start = true;
+                self.select_source(ui, path);
+                break;
+            }
+            let text = format!("{} 已断开，跳过", folder_name(&path));
+            self.push_log(Duration::ZERO, 2, text.clone());
+            self.earlier.push((2, text));
+        }
+        self.show_volumes();
+    }
+
+    /// Starts a queued card once it is scanned, or skips it when it cannot be copied.
+    fn drive_queue(&mut self, ui: &MainWindow) {
+        if !self.auto_start {
+            return;
+        }
+        if ui.get_can_start() {
+            self.auto_start = false;
+            self.start(ui);
+            return;
+        }
+        let checked = self.files.as_ref().is_none_or(|files| files.is_empty())
+            || self.space.is_some()
+            || self.destinations.is_err()
+            || self.target_roots.is_empty();
+        if !ui.get_scanning() && checked {
+            let text = format!("{} 没有开始：{}", ui.get_source_name(), ui.get_hint());
+            self.push_log(Duration::ZERO, 2, text.clone());
+            notify("GuardianCopy", &text);
+            self.earlier.push((2, text));
+            self.next_in_queue(ui);
+        }
+    }
+
+    fn load_settings(&mut self, ui: &MainWindow) {
+        let Some(path) = settings_path() else { return };
+        match settings::load(&path) {
+            Ok(settings) => self.settings = settings,
+            Err(err) => {
+                // Kept, so that saving does not wipe presets that could be repaired.
+                let _ = std::fs::rename(&path, path.with_extension("broken.json"));
+                self.push_log(Duration::ZERO, 2, format!("设置读不了，已恢复默认：{err}"));
+            }
+        }
+        self.show_rules(ui);
+        self.show_presets(ui);
+        self.arrange(ui);
+    }
+
+    fn save_settings(&self) {
+        let Some(path) = settings_path() else { return };
+        if let Err(err) = settings::save(&path, &self.settings) {
+            self.push_log(Duration::ZERO, 2, format!("设置没有存上：{err}"));
+        }
+    }
+
+    fn show_rules(&self, ui: &MainWindow) {
+        let current = &self.settings.current;
+        ui.set_rule_folder(current.rules.folder.as_str().into());
+        ui.set_rule_rename(current.rules.rename.as_str().into());
+        ui.set_rule_project(current.project.as_str().into());
+        ui.set_rule_mhl(current.mhl);
+        ui.set_rule_camera(self.values.camera.as_str().into());
+        ui.set_rule_card(self.values.card.as_str().into());
+    }
+
+    fn show_presets(&self, ui: &MainWindow) {
+        let names: Vec<SharedString> = self.settings.presets.iter().map(|p| p.name.as_str().into()).collect();
+        ui.set_presets(ModelRc::new(VecModel::from(names)));
+    }
+
+    fn rules_edited(&mut self, ui: &MainWindow) {
+        let current = &mut self.settings.current;
+        current.rules.folder = ui.get_rule_folder().into();
+        current.rules.rename = ui.get_rule_rename().into();
+        current.mhl = ui.get_rule_mhl();
+        let project = String::from(ui.get_rule_project());
+        let project_changed = current.project != project;
+        current.project = project;
+        self.values.camera = ui.get_rule_camera().into();
+        if ui.get_rule_card() != self.values.card.as_str() {
+            self.values.card = ui.get_rule_card().into();
+            self.card_auto = false;
+        } else if project_changed && self.card_auto {
+            self.values.card = history::next_card(&load_records(), &self.values.date, &self.settings.current.project);
+            ui.set_rule_card(self.values.card.as_str().into());
+        }
+        self.preview_rules(ui);
+    }
+
+    fn save_preset(&mut self, ui: &MainWindow) {
+        let name = ui.get_preset_name().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let preset = Preset { name, targets: self.target_roots.clone(), ..self.settings.current.clone() };
+        // The same name replaces the older one.
+        match self.settings.presets.iter_mut().find(|p| p.name == preset.name) {
+            Some(old) => *old = preset,
+            None => self.settings.presets.push(preset),
+        }
+        self.save_settings();
+        self.show_presets(ui);
+        ui.set_preset_name("".into());
+    }
+
+    fn apply_preset(&mut self, ui: &MainWindow, index: usize) {
+        let Some(preset) = self.settings.presets.get(index).cloned().filter(|_| !self.running()) else { return };
+        if !preset.targets.is_empty() {
+            self.target_roots.clone_from(&preset.targets);
+            self.backup = None;
+        }
+        self.settings.current = Preset { name: String::new(), targets: Vec::new(), ..preset };
+        if self.card_auto {
+            self.values.card = history::next_card(&load_records(), &self.values.date, &self.settings.current.project);
+        }
+        self.show_rules(ui);
+        self.preview_rules(ui);
+    }
+
+    /// Works out where every file goes.
+    fn arrange(&mut self, ui: &MainWindow) {
+        self.preview_rules(ui);
+        let files = self.files.clone().unwrap_or_default();
+        self.destinations = layout::destinations(&files, &self.settings.current.rules, &self.values).map(Arc::new);
+        if let Err(err) = &self.destinations {
+            ui.set_rules_error(err.as_str().into());
+            ui.set_rules_summary(err.as_str().into());
+        }
+    }
+
+    /// Shows the result for one file. Without a card there is an example.
+    fn preview_rules(&mut self, ui: &MainWindow) {
+        let current = &self.settings.current;
+        self.values.project.clone_from(&current.project);
+        let mut values = self.values.clone();
+        let example = SourceFile { relative: "DCIM/100CANON/IMG_0001.CR3".into(), bytes: 0, modified: None };
+        let files = self.files.as_deref();
+        let file = files.and_then(|f| f.iter().find(|f| is_photo(&f.relative)).or(f.first())).unwrap_or(&example);
+        if self.source.is_none() {
+            values.date = layout::day(&history::local_time(history::now()));
+            for (value, sample) in [(&mut values.camera, "EOS R5"), (&mut values.card, "001"), (&mut values.volume, "EOS_DIGITAL")] {
+                if value.is_empty() {
+                    *value = sample.to_string();
+                }
+            }
+        }
+        let (text, error) = match layout::destinations(std::slice::from_ref(file), &current.rules, &values) {
+            Ok(paths) => (paths[0].display().to_string(), String::new()),
+            Err(err) => (String::new(), err),
+        };
+        let summary = match layout::common_folder(&current.rules, &values) {
+            _ if !error.is_empty() => error.clone(),
+            Ok(folder) if folder != Path::new("") => format!("放进 {}", folder.display()),
+            _ => "直接拷进目标，不建文件夹".to_string(),
+        };
+        ui.set_rules_preview(text.into());
+        ui.set_rules_error(error.into());
+        ui.set_rules_summary(summary.into());
+    }
+
+    /// Reads the lists of an old backup in the background, then checks it.
+    fn load_backup(&mut self, ui: &MainWindow, folder: PathBuf) {
+        if self.running() {
+            return;
+        }
+        self.queue.clear();
+        self.auto_start = false;
+        self.earlier.clear();
+        self.show_volumes();
+        self.source = None;
+        self.files = None;
+        self.space_id += 1;
+        ui.set_source_path("".into());
+        ui.set_source_name(folder_name(&folder).into());
+        ui.set_source_summary("正在读取清单…".into());
+        ui.set_scanning(true);
+        ui.set_can_start(false);
+        ui.set_hint("正在读取清单".into());
+        ui.set_kinds(ModelRc::default());
+        self.file_model.set_vec(Vec::new());
+        self.cell_model.set_vec(Vec::new());
+        self.backup = Some(folder.clone());
+        self.reset_progress(ui);
+        self.rebuild_targets();
+        let id = self.scan_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let current = Arc::clone(&self.scan_id);
+        std::thread::spawn(move || {
+            let expected = manifest::expected(&folder, || current.load(Ordering::Relaxed) == id);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app, ui| {
+                    if app.scan_id.load(Ordering::Relaxed) == id {
+                        app.backup_loaded(ui, folder, expected);
+                    }
+                })
+            });
+        });
+    }
+
+    fn backup_loaded(&mut self, ui: &MainWindow, folder: PathBuf, expected: std::io::Result<Option<Expected>>) {
+        ui.set_scanning(false);
+        let problem = match expected {
+            Ok(None) => return,
+            Ok(Some(expected)) if !expected.files.is_empty() => {
+                let session = Session::recheck(folder, expected);
+                let bytes = bytes_text(session.total_bytes);
+                ui.set_source_summary(format!("复查 {} 个文件，{bytes}", session.files.len()).into());
+                ui.set_kinds(ModelRc::new(VecModel::from(kind_items(&session.files, session.total_bytes))));
+                self.files = Some(Arc::clone(&session.files));
+                self.launch(ui, session, "复查中");
+                return;
+            }
+            Ok(Some(expected)) if !expected.broken.is_empty() => format!("清单读不了：{}", expected.broken.join("；")),
+            Ok(Some(_)) => "清单里没有这个文件夹里的文件".to_string(),
+            Err(err) => err.to_string(),
+        };
+        ui.set_source_summary("没有开始复查".into());
+        ui.set_hint(problem.as_str().into());
+        self.push_log(Duration::ZERO, 2, problem);
     }
 
     /// Cameras give all their cards the same name, and a card may come back with new photos on it.
@@ -353,6 +747,7 @@ impl App {
         if self.running() {
             return;
         }
+        self.backup = None;
         ui.set_source_path(path.display().to_string().into());
         ui.set_source_name(folder_name(&path).into());
         ui.set_source_summary("正在扫描…".into());
@@ -388,17 +783,19 @@ impl App {
                 }
                 current.load(Ordering::Relaxed) == id
             });
+            let photo = result.as_ref().ok().and_then(|s| s.as_ref()?.files.iter().find(|f| is_photo(&f.relative)));
+            let camera = photo.and_then(|f| crate::core::camera::camera_model(&path.join(&f.relative)));
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|app, ui| {
                     if app.scan_id.load(Ordering::Relaxed) == id {
-                        app.scan_finished(ui, result);
+                        app.scan_finished(ui, result, camera);
                     }
                 })
             });
         });
     }
 
-    fn scan_finished(&mut self, ui: &MainWindow, result: std::io::Result<Option<Scan>>) {
+    fn scan_finished(&mut self, ui: &MainWindow, result: std::io::Result<Option<Scan>>, camera: Option<String>) {
         ui.set_scanning(false);
         let Scan { files, unreadable, companions } = match result {
             Ok(Some(scan)) => scan,
@@ -414,35 +811,71 @@ impl App {
         if !unreadable.is_empty() {
             summary += &format!("；{} 处读不了", unreadable.len());
         }
+        let records = load_records();
+        let (known, fresh) = self.recognise(&files, &records);
+        if known.is_some() && !fresh.is_empty() {
+            summary += &format!("；{} 个是新的", fresh.len());
+        }
         ui.set_source_summary(summary.into());
+        let known_text = known.map(|last| {
+            let time = history::local_time(last.ended);
+            format!("这张卡 {time} 拷过，当时 {} 个文件，现在 {} 个", last.files, files.len())
+        });
+        // A card that was copied before goes into the same folder again, so nothing is stored twice.
+        let known = known.filter(|record| !record.date.is_empty());
+        self.values = Values {
+            date: known.map_or_else(|| layout::day(&history::local_time(history::now())), |r| r.date.clone()),
+            project: self.settings.current.project.clone(),
+            camera: camera.unwrap_or_else(|| "未知相机".to_string()),
+            card: String::new(),
+            volume: self.source.as_deref().map(folder_name).unwrap_or_default(),
+        };
+        let same_project = known.filter(|r| r.project == self.values.project && !r.card.is_empty());
+        self.values.card = same_project.map_or_else(
+            || history::next_card(&records, &self.values.date, &self.values.project),
+            |r| r.card.clone(),
+        );
+        self.card_auto = same_project.is_none();
+        self.show_rules(ui);
         ui.set_kinds(ModelRc::new(VecModel::from(kind_items(&files, total))));
         self.files = Some(Arc::new(files));
         self.unreadable = unreadable;
+        self.arrange(ui);
         self.reset_progress(ui);
+        for index in fresh {
+            if let Some(mut row) = self.file_model.row_data(index) {
+                row.fresh = true;
+                self.file_model.set_row_data(index, row);
+            }
+        }
         if companions > 0 {
             self.push_log(Duration::ZERO, 0, format!("跳过 {companions} 个 macOS 自动生成的 ._ 附属文件"));
         }
         for place in &self.unreadable {
             self.push_log(Duration::ZERO, 2, format!("读不了，不会拷贝：{place}"));
         }
-        self.show_last_copy();
+        if let Some(record) = known_text {
+            self.push_log(Duration::ZERO, 3, record);
+        }
         self.check_space(ui);
     }
 
-    /// Tells when this very card was copied before.
-    fn show_last_copy(&self) {
-        let (Some(source), Some(mount), Some(files)) = (&self.source, &self.source_mount, &self.files) else { return };
-        let Some(first) = files.first().filter(|_| mount.point() == source).map(SourceFile::fingerprint) else { return };
-        let records = history_path().and_then(|path| history::load(&path).ok()).unwrap_or_default();
-        if let Some(last) = records.iter().find(|r| r.first_file.as_ref() == Some(&first)) {
-            let time = history::local_time(last.ended);
-            let text = format!("这张卡 {time} 拷过，当时 {} 个文件，现在 {} 个", last.files, files.len());
-            self.push_log(Duration::ZERO, 3, text);
+    /// Finds the last copy of this very card, and the files that are new since.
+    fn recognise<'a>(&self, files: &[SourceFile], records: &'a [Record]) -> (Option<&'a Record>, Vec<usize>) {
+        let whole = self.source_mount.as_ref().is_some_and(|mount| Some(mount.point()) == self.source.as_deref());
+        let Some(first) = files.first().filter(|_| whole).map(SourceFile::fingerprint) else { return (None, Vec::new()) };
+        let known = records.iter().find(|r| r.first_file.as_ref() == Some(&first));
+        let copied: HashSet<String> =
+            history_path().and_then(|path| history::copied_files(&path, &first).ok()).unwrap_or_default();
+        if known.is_none() || copied.is_empty() {
+            return (known, Vec::new());
         }
+        (known, (0..files.len()).filter(|i| !copied.contains(&files[*i].fingerprint())).collect())
     }
 
     fn add_target(&mut self, ui: &MainWindow, path: PathBuf) {
         if !self.running() && !self.target_roots.contains(&path) {
+            self.backup = None;
             self.target_roots.push(path);
             self.check_space(ui);
         }
@@ -453,17 +886,20 @@ impl App {
     fn check_space(&mut self, ui: &MainWindow) {
         self.space_id += 1;
         // A repeated check keeps the old answer on screen until the new one is there.
-        if self.space.as_ref().is_some_and(|s| s.len() != self.target_roots.len()) || self.files.is_none() {
+        if self.space.as_ref().is_some_and(|s| s.len() != self.target_roots.len()) || self.files.is_none() || self.destinations.is_err() {
             self.space = None;
         }
         self.rebuild_targets();
         self.refresh_hint(ui);
-        let Some(files) = self.files.clone().filter(|_| !self.target_roots.is_empty()) else { return };
+        let ready = self.source.is_some() && !self.target_roots.is_empty();
+        let (Some(files), Ok(destinations)) = (self.files.clone().filter(|_| ready), self.destinations.clone()) else {
+            return;
+        };
         let (id, roots) = (self.space_id, self.target_roots.clone());
         std::thread::spawn(move || {
             let needs: Vec<_> = roots
                 .iter()
-                .map(|root| space_need(root, files.iter().map(|f| (root.join(&f.relative), f.bytes))))
+                .map(|root| space_need(root, destinations.iter().zip(files.iter()).map(|(d, f)| (root.join(d), f.bytes))))
                 .collect();
             let known: Vec<_> = needs.iter().flatten().copied().collect();
             let mut short = shortfalls(&known).into_iter();
@@ -484,8 +920,8 @@ impl App {
     }
 
     fn rebuild_targets(&mut self) {
-        let items: Vec<TargetItem> = self
-            .target_roots
+        let shown = self.backup.as_ref().map_or(self.target_roots.as_slice(), std::slice::from_ref);
+        let items: Vec<TargetItem> = shown
             .iter()
             .enumerate()
             .map(|(index, root)| {
@@ -519,6 +955,9 @@ impl App {
 
     /// Shows what is still missing before a task can start.
     fn refresh_hint(&self, ui: &MainWindow) {
+        if self.backup.is_some() {
+            return;
+        }
         let inside = |s: &PathBuf| self.target_roots.iter().any(|t| target_inside_source(s, t));
         let (ready, hint) = match (&self.source, &self.files) {
             (None, _) => (false, "先选择数据源".to_string()),
@@ -528,6 +967,7 @@ impl App {
             (Some(_), Some(files)) if files.is_empty() => (false, "数据源里没有文件".to_string()),
             _ if self.target_roots.is_empty() => (false, "再添加至少一个拷贝目标".to_string()),
             (Some(source), _) if inside(source) => (false, "目标不能在数据源里面".to_string()),
+            _ if self.destinations.is_err() => (false, "请先修改整理方式".to_string()),
             _ if self.space.is_none() => (false, "正在检查目标空间".to_string()),
             _ if self.space.iter().flatten().any(Result::is_err) => (false, "有目标无法使用，请检查硬盘".to_string()),
             _ if self.space.iter().flatten().any(|s| *s != Ok(0)) => {
@@ -563,8 +1003,13 @@ impl App {
         ui.set_failed_count(0);
         ui.set_report_path("".into());
         ui.set_verdict_level(0);
+        ui.set_can_eject(false);
+        ui.set_recheck(self.backup.is_some());
         ui.set_files_y(0.0);
         self.log_model.set_vec(Vec::new());
+        for (level, text) in &self.earlier {
+            self.push_log(Duration::ZERO, *level, text.clone());
+        }
         self.reset_samples();
 
         let Some(files) = &self.files else { return };
@@ -602,17 +1047,32 @@ impl App {
             return;
         }
         let mut session = Session::new(source, self.target_roots.clone(), Arc::clone(&files), self.unreadable.clone());
+        let (Ok(destinations), Ok(folder)) =
+            (self.destinations.clone(), layout::common_folder(&self.settings.current.rules, &self.values))
+        else {
+            return;
+        };
+        let mhl = self.settings.current.mhl;
+        session.arrangement = Arrangement { destinations, folder, mhl, values: self.values.clone() };
+        self.launch(ui, session, "拷贝中");
+    }
+
+    fn launch(&mut self, ui: &MainWindow, mut session: Session, stage_text: &str) {
         session.history = history_path();
         let session = Arc::new(session);
+        let files = &session.files;
         self.reset_progress(ui);
         self.rebuild_targets();
+        ui.set_can_start(false);
         ui.set_stage(1);
-        ui.set_stage_text("拷贝中".into());
+        ui.set_stage_text(stage_text.into());
         self.push_log(Duration::ZERO, 0, format!("开始：{} 个文件，{}", files.len(), bytes_text(session.total_bytes)));
         self.run = Some(Run {
             session: Arc::clone(&session),
             history: vec![(Instant::now(), 0, 0)],
             speeds: Vec::new(),
+            progress: (Instant::now(), 0),
+            stalled: false,
         });
         std::thread::spawn(move || session.run());
     }
@@ -623,7 +1083,7 @@ impl App {
 
     /// Copies the live counters to the screen.
     fn poll(&mut self, ui: &MainWindow) {
-        let Some(mut run) = self.run.take() else { return };
+        let Some(mut run) = self.run.take() else { return self.drive_queue(ui) };
         let session = Arc::clone(&run.session);
         // Read this first: once it is set, the counters below are final.
         let finish = session.finish();
@@ -641,9 +1101,27 @@ impl App {
         self.show_totals(ui, &session);
         self.show_speed(ui, &mut run);
         self.show_waiting(ui, &session);
+        self.show_stall(ui, &mut run);
 
         match finish {
-            Some(finish) => self.show_finish(ui, &session, finish),
+            Some(finish) => {
+                // The same card may be copied again, for example to one more disk.
+                self.refresh_hint(ui);
+                self.show_finish(ui, &session, &finish);
+                if finish.interrupted {
+                    self.queue.clear();
+                    self.show_volumes();
+                } else if !self.queue.is_empty() {
+                    let verdict = &finish.verdict;
+                    let level = match verdict.safety {
+                        Safety::Safe => 1,
+                        Safety::Unsafe => 2,
+                        Safety::OneDisk | Safety::FolderOnly => 3,
+                    };
+                    self.earlier.push((level, format!("{}（{}）", verdict.title, verdict.detail)));
+                    self.next_in_queue(ui);
+                }
+            }
             None => self.run = Some(run),
         }
     }
@@ -655,8 +1133,8 @@ impl App {
             let phase = session.file_phase(index);
             if let Some(mut row) = self.file_model.row_data(index) {
                 row.phase = phase as i32;
-                let shown = if phase == Phase::Done { 1.0 } else { 0.0 };
-                (row.written, row.verified) = (shown, shown);
+                row.verified = if phase == Phase::Done { 1.0 } else { 0.0 };
+                row.written = if session.is_recheck() { 0.0 } else { row.verified };
                 self.file_model.set_row_data(index, row);
             }
             self.show_cell(session, index);
@@ -743,6 +1221,31 @@ impl App {
         }
     }
 
+    /// A drive can stop answering without being unplugged. A system call on it then never returns,
+    /// so nothing can be reported from the copying thread itself.
+    fn show_stall(&self, ui: &MainWindow, run: &mut Run) {
+        let targets = &run.session.targets;
+        let moved = targets.iter().map(|t| t.total_written() + t.total_verified() + t.failed() as u64).sum();
+        if moved != run.progress.1 || run.session.waiting().is_some() {
+            run.progress = (Instant::now(), moved);
+        }
+        let stalled = run.progress.0.elapsed() >= STALL_AFTER;
+        if stalled {
+            let seconds = run.progress.0.elapsed().as_secs();
+            ui.set_hint(if ui.get_stage() == 2 {
+                "磁盘没有响应，停不下来。可以直接退出软件，已校验的文件不受影响".into()
+            } else {
+                format!("已经 {seconds} 秒没有进展，磁盘可能没有响应。请检查连接，或重新插拔").into()
+            });
+        } else if run.stalled {
+            ui.set_hint("".into());
+        }
+        if stalled && !run.stalled {
+            self.push_log(run.session.started.elapsed(), 3, "磁盘很久没有响应".into());
+        }
+        run.stalled = stalled;
+    }
+
     fn show_targets(&self, session: &Session) {
         for (index, target) in session.targets.iter().enumerate() {
             let Some(old) = self.target_model.row_data(index) else { continue };
@@ -773,13 +1276,14 @@ impl App {
         let all = session.total_bytes * targets;
         let (written, verified) = (sum(|t| t.written_overall()), sum(|t| t.verified_overall()));
         let failed = sum(|t| t.failed_bytes());
-        ui.set_written(ratio(written, all));
+        let recheck = session.is_recheck();
+        ui.set_written(if recheck { 0.0 } else { ratio(written, all) });
         ui.set_verified(ratio(verified, all));
         ui.set_failed_ratio(ratio(failed, all));
         // Share of the work that is dealt with, failures included.
-        let overall = ratio(written + verified + 2 * failed, 2 * all);
+        let overall = if recheck { ratio(verified + failed, all) } else { ratio(written + verified + 2 * failed, 2 * all) };
         ui.set_percent(percent_text(overall).into());
-        ui.set_data_text(pair_text(written, all).into());
+        ui.set_data_text(pair_text(if recheck { verified } else { written }, all).into());
 
         let count = session.files.len();
         let done = (0..count).filter(|i| session.file_phase(*i) == Phase::Done).count();
@@ -824,9 +1328,15 @@ impl App {
         }
     }
 
-    fn show_finish(&self, ui: &MainWindow, session: &Session, finish: Finish) {
+    fn show_finish(&self, ui: &MainWindow, session: &Session, finish: &Finish) {
         let failed = ui.get_failed_count();
+        let whole = finish.verdict.safety == Safety::Safe;
         let (stage, text) = match (finish.interrupted, failed) {
+            (false, _) if session.is_recheck() => match failed {
+                0 if whole => (3, "全部完好"),
+                0 => (4, "没有查完"),
+                _ => (4, "有文件损坏"),
+            },
             (true, _) => (5, "已中断"),
             (false, 0) if !session.unreadable.is_empty() => (4, "完成，有遗漏"),
             (false, 0) => (3, "全部校验通过"),
@@ -837,6 +1347,9 @@ impl App {
         ui.set_verdict_level(safety_level(finish.verdict.safety));
         ui.set_verdict_title(finish.verdict.title.as_str().into());
         ui.set_verdict_detail(finish.verdict.detail.as_str().into());
+        let is_volume = session.source_root.parent() == Some(Path::new("/Volumes"));
+        ui.set_can_eject(is_volume && !session.is_recheck());
+        notify(&finish.verdict.title, &finish.verdict.detail);
         ui.set_eta("--".into());
         ui.set_elapsed(clock_text(finish.elapsed).into());
         // The live speed means nothing any more; show the average of the whole task.
@@ -847,7 +1360,7 @@ impl App {
         ui.set_write_speed(speed_text(total(|t| t.total_written())).into());
         ui.set_verify_speed(speed_text(total(|t| t.total_verified())).into());
         self.push_log(finish.elapsed, if stage == 3 { 1 } else { 2 }, format!("{text}，用时 {}", clock_text(finish.elapsed)));
-        match finish.report {
+        match &finish.report {
             Ok(path) => {
                 self.push_log(finish.elapsed, 0, format!("报告：{}", path.display()));
                 ui.set_report_path(path.display().to_string().into());
@@ -856,6 +1369,8 @@ impl App {
         }
         ui.set_hint(
             match stage {
+                5 if session.is_recheck() => "复查已中断，再次复查会从头开始".to_string(),
+                _ if session.is_recheck() => format!("检查了 {} 个文件", session.targets[0].succeeded() + session.targets[0].failed()),
                 3 => {
                     let mut text = format!("{} 个文件全部校验通过", session.files.len());
                     if finish.already_there > 0 {
@@ -875,6 +1390,10 @@ impl App {
     }
 }
 
+fn load_records() -> Vec<Record> {
+    history_path().and_then(|path| history::load(&path).ok()).unwrap_or_default()
+}
+
 fn ratio(part: u64, whole: u64) -> f32 {
     if whole == 0 {
         return 0.0;
@@ -891,11 +1410,8 @@ fn extension(path: &Path) -> String {
 }
 
 fn kind_items(files: &[SourceFile], total: u64) -> Vec<KindItem> {
-    const KINDS: [(&str, &[&str]); 3] = [
-        ("RAW 照片", &["NEF", "NRW", "CR2", "CR3", "ARW", "DNG", "RAF", "ORF", "RW2", "PEF", "3FR", "FFF", "IIQ"]),
-        ("照片", &["JPG", "JPEG", "HEIC", "HIF", "PNG", "TIF", "TIFF"]),
-        ("视频", &["MP4", "MOV", "MXF", "AVI", "MTS", "BRAW", "R3D", "INSV", "360"]),
-    ];
+    const VIDEOS: &[&str] = &["MP4", "MOV", "MXF", "AVI", "MTS", "BRAW", "R3D", "INSV", "360"];
+    const KINDS: [(&str, &[&str]); 3] = [("RAW 照片", RAW_PHOTOS), ("照片", PHOTOS), ("视频", VIDEOS)];
     let mut sums = [(0_usize, 0_u64); 4];
     for file in files {
         let ext = extension(&file.relative);
@@ -918,19 +1434,6 @@ fn kind_items(files: &[SourceFile], total: u64) -> Vec<KindItem> {
 /// Never rounds up to 100% while something is still left to do.
 fn percent_text(ratio: f32) -> String {
     format!("{:.1}%", (f64::from(ratio) * 1000.0).floor() / 10.0)
-}
-
-/// Decimal units, like Finder and the capacity printed on memory cards.
-fn bytes_text(bytes: u64) -> String {
-    let units = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1000.0 && unit < units.len() - 1 {
-        value /= 1000.0;
-        unit += 1;
-    }
-    let digits = if unit == 0 || value >= 100.0 { 0 } else if value >= 10.0 { 1 } else { 2 };
-    format!("{value:.digits$} {}", units[unit])
 }
 
 /// "0.05 / 2.90 GB": both in the unit of the whole, so that it fits its column.

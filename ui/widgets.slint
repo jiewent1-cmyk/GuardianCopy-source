@@ -114,13 +114,15 @@ export component Rings inherits Rectangle {
     in property <float> written;
     in property <float> verified;
     in property <float> failed;
+    /// False for a re-check, which leaves the outer ring empty.
+    in property <bool> writes: true;
     in property <string> percent;
     in property <string> caption;
     in property <color> caption-tone;
 
     Arc { r: 92; ratio: 1; stroke: Theme.track; stroke-width: 10px; }
     Arc { r: 76; ratio: 1; stroke: Theme.track; stroke-width: 10px; }
-    if root.failed > 0 : Arc { r: 92; ratio: root.written + root.failed; stroke: Theme.bad; stroke-width: 10px; }
+    if root.failed > 0 && root.writes : Arc { r: 92; ratio: root.written + root.failed; stroke: Theme.bad; stroke-width: 10px; }
     if root.failed > 0 : Arc { r: 76; ratio: root.verified + root.failed; stroke: Theme.bad; stroke-width: 10px; }
     if root.written > 0 : Arc { r: 92; ratio: root.written; stroke: Theme.write; stroke-width: 10px; }
     if root.verified > 0 : Arc { r: 76; ratio: root.verified; stroke: Theme.verify; stroke-width: 10px; }
@@ -143,4 +145,64 @@ export component Rings inherits Rectangle {
             color: root.caption-tone;
         }
     }
+}
+
+export component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in-out property <string> text <=> input.text;
+    callback edited();
+    spacing: 5px;
+    horizontal-stretch: 1;
+    Text { text: root.label; font-size: 11px; color: Theme.dim; }
+    Rectangle {
+        height: 32px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: input.has-focus ? Theme.write : Theme.line;
+        background: Theme.raised;
+        clip: true;
+        TouchArea { mouse-cursor: MouseCursor.text; clicked => { input.focus(); } }
+        if input.text == "" : Text { x: 10px; text: root.placeholder; font-size: 12px; color: Theme.faint; }
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: 100%;
+            font-size: 13px;
+            color: Theme.text;
+            vertical-alignment: center;
+            single-line: true;
+            accessible-role: text-input;
+            accessible-label: root.label;
+            edited => { root.edited(); }
+        }
+    }
+}
+
+export component Check inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    callback toggled();
+    height: 24px;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: root.checked ? Theme.write : Theme.faint;
+                background: root.checked ? Theme.write : Theme.raised;
+                if root.checked : Text { text: "✓"; font-size: 12px; font-weight: 700; color: #04121a; }
+            }
+        }
+        Text { text: root.text; font-size: 12px; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+    }
+    TouchArea { mouse-cursor: pointer; clicked => { root.checked = !root.checked; root.toggled(); } }
 }

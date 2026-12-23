@@ -84,6 +84,43 @@ pub fn judge(facts: &Facts) -> Verdict {
     Verdict { safety, title, detail }
 }
 
+/// What is known after an old backup was checked again.
+#[derive(Debug, Default, Clone)]
+pub struct Recheck {
+    pub name: String,
+    pub files: usize,
+    pub damaged: usize,
+    pub unfinished: usize,
+    pub unlisted: usize,
+    pub broken_lists: usize,
+}
+
+pub fn judge_recheck(facts: &Recheck) -> Verdict {
+    let name = &facts.name;
+    let mut remarks = Vec::new();
+    if facts.unfinished > 0 {
+        remarks.push(format!("还有 {} 个文件没查", facts.unfinished));
+    }
+    if facts.broken_lists > 0 {
+        remarks.push(format!("清单里有 {} 处读不了，可能有文件没查到", facts.broken_lists));
+    }
+    let complete = remarks.is_empty();
+    if facts.unlisted > 0 {
+        remarks.push(format!("另有 {} 个文件不在清单里，没有检查", facts.unlisted));
+    }
+    let checked = facts.files - facts.unfinished;
+    let (safety, title) = if facts.damaged > 0 {
+        remarks.insert(0, "请从其他备份恢复，报告开头列出了这些文件".to_string());
+        (Safety::Unsafe, format!("{name} 有 {} 个文件损坏或缺失", facts.damaged))
+    } else if !complete {
+        (Safety::Unsafe, format!("{name} 没有查完"))
+    } else {
+        remarks.insert(0, format!("{checked} 个文件和拷贝时一样"));
+        (Safety::Safe, format!("{name} 完好"))
+    };
+    Verdict { safety, title, detail: remarks.join("；") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +134,20 @@ mod tests {
         assert_eq!(judge(&good()).safety, Safety::Safe);
         assert_eq!(judge(&Facts { disks: 1, ..good() }).safety, Safety::OneDisk);
         assert_eq!(judge(&Facts { whole_volume: false, ..good() }).safety, Safety::FolderOnly);
+    }
+
+    #[test]
+    fn a_recheck_is_only_good_when_every_file_was_seen() {
+        let good = Recheck { name: "盘".into(), files: 3, unlisted: 1, ..Default::default() };
+        assert_eq!(judge_recheck(&good).safety, Safety::Safe);
+        assert!(judge_recheck(&good).detail.contains("没有检查"));
+        for facts in [
+            Recheck { damaged: 1, ..good.clone() },
+            Recheck { unfinished: 1, ..good.clone() },
+            Recheck { broken_lists: 1, ..good.clone() },
+        ] {
+            assert_eq!(judge_recheck(&facts).safety, Safety::Unsafe, "{facts:?}");
+        }
     }
 
     #[test]

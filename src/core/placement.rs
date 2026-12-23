@@ -10,6 +10,7 @@ use std::thread;
 use crate::core::metadata::sync_basic_file_metadata;
 use crate::core::pipeline::{copy_and_verify, hash_file, CopyJob, PipelineError};
 use crate::core::progress::{Phase, TargetProgress};
+use crate::core::stream_engine::FileHash;
 
 const PART_SUFFIX: &str = ".guardiancopy-part";
 
@@ -32,7 +33,7 @@ pub struct Wanted<'a> {
 
 enum Spot {
     Free(PathBuf),
-    AlreadyThere(PathBuf),
+    AlreadyThere(PathBuf, FileHash),
 }
 
 /// Copies `source` to every target while reading it once. Each copy goes through a temporary
@@ -44,7 +45,7 @@ pub fn place_file(
     block_size: usize,
     channel_depth: usize,
     cancel: &AtomicBool,
-) -> Vec<Result<Placed, PipelineError>> {
+) -> Vec<Result<(Placed, FileHash), PipelineError>> {
     let meta = match std::fs::metadata(source) {
         Ok(meta) => meta,
         Err(err) => {
@@ -54,16 +55,17 @@ pub fn place_file(
     };
 
     // Only needed when a target already has a file of the same name and size.
-    let source_hash: Mutex<Option<String>> = Mutex::new(None);
+    let source_hash: Mutex<Option<FileHash>> = Mutex::new(None);
     let hash_source = || {
         let mut slot = source_hash.lock().unwrap();
-        if slot.is_none() {
-            *slot = Some(hash_file(source, block_size, cancel, |_| ()).map_err(|err| match err {
+        if let Some(hash) = slot.as_ref() {
+            return Ok(hash.clone());
+        }
+        let hash = hash_file(source, block_size, cancel, |_| ()).map_err(|err| match err {
                 PipelineError::Io(err) => PipelineError::Source(Arc::new(err)),
                 other => other,
-            })?);
-        }
-        Ok(slot.clone().unwrap_or_default())
+            })?;
+        Ok(slot.insert(hash).clone())
     };
     let spots: Vec<Result<Spot, PipelineError>> = thread::scope(|scope| {
         let searches: Vec<_> = targets
@@ -92,15 +94,14 @@ pub fn place_file(
         .zip(targets.iter().zip(&parts))
         .map(|(spot, (target, part))| {
             let spot = match spot? {
-                Spot::AlreadyThere(path) => return Ok(Placed::AlreadyThere(path)),
+                Spot::AlreadyThere(path, hash) => return Ok((Placed::AlreadyThere(path), hash)),
                 Spot::Free(path) => path,
             };
             let copy = copies.next().unwrap_or(Err(PipelineError::ThreadPanic));
-            if let Err(err) = copy.and_then(|()| finish(&meta, part, &spot)) {
+            let hash = copy.and_then(|hash| finish(&meta, part, &spot).map(|()| hash)).inspect_err(|_| {
                 let _ = std::fs::remove_file(part);
-                return Err(err);
-            }
-            Ok(if spot == target.path { Placed::Copied } else { Placed::Renamed(spot) })
+            })?;
+            Ok((if spot == target.path { Placed::Copied } else { Placed::Renamed(spot) }, hash))
         })
         .collect()
 }
@@ -111,7 +112,7 @@ fn find_spot(
     source_len: u64,
     block_size: usize,
     cancel: &AtomicBool,
-    hash_source: &dyn Fn() -> Result<String, PipelineError>,
+    hash_source: &dyn Fn() -> Result<FileHash, PipelineError>,
 ) -> Result<Spot, PipelineError> {
     if let Some(folder) = target.path.parent() {
         std::fs::create_dir_all(folder)?;
@@ -123,8 +124,9 @@ fn find_spot(
         let meta = std::fs::metadata(&candidate).ok();
         if meta.is_some_and(|m| m.is_file() && m.len() == source_len) {
             target.progress.set_phase(Phase::Verifying);
-            if hash_source()? == hash_file(&candidate, block_size, cancel, |_| ())? {
-                return Ok(Spot::AlreadyThere(candidate));
+            let hash = hash_source()?;
+            if hash == hash_file(&candidate, block_size, cancel, |_| ())? {
+                return Ok(Spot::AlreadyThere(candidate, hash));
             }
         }
         number += 1;
@@ -207,7 +209,11 @@ mod tests {
 
     fn place(source: &Path, wanted: &Path, cancel: bool) -> Result<Placed, PipelineError> {
         let target = Wanted { path: wanted, progress: &TargetProgress::default() };
-        place_file(source, &[target], MIN_BLOCK_SIZE, 2, &AtomicBool::new(cancel)).remove(0)
+        let result = place_file(source, &[target], MIN_BLOCK_SIZE, 2, &AtomicBool::new(cancel)).remove(0);
+        result.map(|(placed, hash)| {
+            assert_eq!(hash.blake3, blake3::hash(&fs::read(source).unwrap()).to_hex().to_string());
+            placed
+        })
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -248,7 +254,7 @@ mod tests {
         let targets = [&present, &taken, &fresh].map(|path| Wanted { path, progress: &progress });
         let placed: Vec<Placed> = place_file(&source, &targets, MIN_BLOCK_SIZE, 2, &AtomicBool::new(false))
             .into_iter()
-            .map(Result::unwrap)
+            .map(|result| result.unwrap().0)
             .collect();
         let second = taken.with_file_name("a_2.NEF");
         assert_eq!(placed, [Placed::AlreadyThere(present), Placed::Renamed(second.clone()), Placed::Copied]);

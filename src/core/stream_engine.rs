@@ -9,7 +9,34 @@ pub const MAX_BLOCK_SIZE: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashResult {
     pub bytes_read: u64,
-    pub blake3_hex: String,
+    pub hash: FileHash,
+}
+
+/// BLAKE3 decides whether a copy is good. ASC MHL does not know it, so XXH128 comes along for that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileHash {
+    pub blake3: String,
+    pub xxh128: String,
+}
+
+#[derive(Default)]
+pub struct FileHasher {
+    blake3: blake3::Hasher,
+    xxh128: xxhash_rust::xxh3::Xxh3Default,
+}
+
+impl FileHasher {
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.blake3.update(bytes);
+        self.xxh128.update(bytes);
+    }
+
+    pub fn finish(&self) -> FileHash {
+        FileHash {
+            blake3: self.blake3.finalize().to_hex().to_string(),
+            xxh128: format!("{:032x}", self.xxh128.digest128()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -61,7 +88,7 @@ where
 
     let file = crate::core::uncached::open(path)?;
     let mut reader = BufReader::with_capacity(block_size, file);
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = FileHasher::default();
     let mut total_bytes = 0_u64;
     let mut buffer = vec![0_u8; block_size];
 
@@ -80,7 +107,7 @@ where
 
     Ok(HashResult {
         bytes_read: total_bytes,
-        blake3_hex: hasher.finalize().to_hex().to_string(),
+        hash: hasher.finish(),
     })
 }
 
@@ -109,7 +136,9 @@ mod tests {
 
         let expected = blake3::hash(b"guardian-copy-stream-hash").to_hex().to_string();
         assert_eq!(result.bytes_read, 25);
-        assert_eq!(result.blake3_hex, expected);
+        assert_eq!(result.hash.blake3, expected);
+        let expected = xxhash_rust::xxh3::xxh3_128(b"guardian-copy-stream-hash");
+        assert_eq!(result.hash.xxh128, format!("{expected:032x}"));
     }
 
     #[test]

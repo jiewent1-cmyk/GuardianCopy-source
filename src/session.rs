@@ -1,7 +1,6 @@
 //! Runs one copy task on worker threads. The UI only polls the shared state here.
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,47 +10,20 @@ use crate::core::awake::StayAwake;
 use crate::core::history::{self, Record};
 use crate::core::placement::{remove_leftovers, Placed};
 use crate::core::progress::{Phase, TargetProgress};
-use crate::core::report::{write_audit_report, AuditReportInput};
+use crate::core::layout::Values;
+use crate::core::manifest::{self, Expected, Manifest};
+use crate::core::mhl;
+use crate::core::pdf::Tone;
+use crate::core::pipeline::{hash_file, PipelineError};
+use crate::core::report::{self, bytes_text, Line, Report};
+use crate::core::source::{differences, missing_or_changed, scan, SourceFile, REPORT_DIR};
+use crate::core::stream_engine::DEFAULT_BLOCK_SIZE;
 use crate::core::resilient::{copy_with_retry, Attempt, FileCopyOutcome, FileCopyStatus, RetryConfig, Target};
-use crate::core::verdict::{judge, Facts, Verdict};
+use crate::core::verdict::{judge, judge_recheck, Facts, Recheck, Verdict};
 use crate::core::volumes::{physical_disk, Mount};
 
-/// Folders the system keeps on every volume. They are not user data and macOS denies access to them.
-const SYSTEM_DIRS: [&str; 5] = [
-    ".Trashes",
-    ".Spotlight-V100",
-    ".fseventsd",
-    ".TemporaryItems",
-    ".DocumentRevisions-V100",
-];
 /// How often an unplugged volume is looked for.
 const RECONNECT_POLL: Duration = Duration::from_millis(500);
-const REPORT_DIR: &str = ".guardiancopy-reports";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceFile {
-    pub relative: PathBuf,
-    pub bytes: u64,
-    pub modified: Option<SystemTime>,
-}
-
-impl SourceFile {
-    /// Tells this file from others with the same name, in one line of text.
-    pub fn fingerprint(&self) -> String {
-        let since_1970 = self.modified.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
-        format!("{}|{}|{}", self.relative.display(), self.bytes, since_1970.map_or(0, |d| d.as_secs()))
-    }
-}
-
-/// What a scan found.
-#[derive(Debug, Default)]
-pub struct Scan {
-    pub files: Vec<SourceFile>,
-    /// Folders or files that could not be read, with the reason.
-    pub unreadable: Vec<String>,
-    /// How many `._name` companions of macOS were left out.
-    pub companions: usize,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -77,7 +49,22 @@ pub struct Finish {
     pub verdict: Verdict,
 }
 
+/// Where the copies go inside each target, and what else is written there.
+#[derive(Debug, Default, Clone)]
+pub struct Arrangement {
+    /// One per file, relative to the target.
+    pub destinations: Arc<Vec<PathBuf>>,
+    /// The folder that all of them share.
+    pub folder: PathBuf,
+    /// Write an ASC MHL into that folder.
+    pub mhl: bool,
+    pub values: Values,
+}
+
 pub struct Session {
+    pub arrangement: Arrangement,
+    /// Set when an old backup is checked instead of copying. The only target is the source itself.
+    recheck: Option<Expected>,
     pub source_root: PathBuf,
     pub target_roots: Vec<PathBuf>,
     pub files: Arc<Vec<SourceFile>>,
@@ -107,7 +94,10 @@ impl Session {
         files: Arc<Vec<SourceFile>>,
         unreadable: Vec<String>,
     ) -> Self {
+        let destinations = Arc::new(files.iter().map(|f| f.relative.clone()).collect());
         Self {
+            arrangement: Arrangement { destinations, ..Default::default() },
+            recheck: None,
             unreadable,
             source_mount: Mount::of(&source_root),
             target_mounts: target_roots.iter().map(|root| Mount::of(root)).collect(),
@@ -126,6 +116,18 @@ impl Session {
             events: Mutex::default(),
             finish: Mutex::default(),
         }
+    }
+
+    /// Checks a backup against the lists that were saved with it.
+    pub fn recheck(folder: PathBuf, mut expected: Expected) -> Self {
+        let files = Arc::new(std::mem::take(&mut expected.files));
+        let mut session = Self::new(folder.clone(), vec![folder], files, Vec::new());
+        session.recheck = Some(expected);
+        session
+    }
+
+    pub fn is_recheck(&self) -> bool {
+        self.recheck.is_some()
     }
 
     pub fn cancel(&self) {
@@ -176,6 +178,10 @@ impl Session {
         self.changed.lock().unwrap().push(index);
     }
 
+    fn destination(&self, target: usize, file: usize) -> PathBuf {
+        self.target_roots[target].join(&self.arrangement.destinations[file])
+    }
+
     fn target_name(&self, target: usize) -> String {
         name_of(&self.target_roots[target])
     }
@@ -183,7 +189,10 @@ impl Session {
     pub fn run(&self) {
         let awake = StayAwake::new();
         if !awake.is_active() {
-            self.log(Level::Note, "没能阻止 Mac 自动睡眠，拷贝期间请保持唤醒".to_string());
+            self.log(Level::Note, "没能阻止 Mac 自动睡眠，任务期间请保持唤醒".to_string());
+        }
+        if let Some(expected) = &self.recheck {
+            return self.run_recheck(expected);
         }
         for place in &self.unreadable {
             self.log(Level::Bad, format!("读不了，没有拷贝：{place}"));
@@ -249,7 +258,7 @@ impl Session {
                 let targets: Vec<Target> = ready
                     .iter()
                     .map(|t| Target {
-                        destination: self.target_roots[*t].join(&file.relative),
+                        destination: self.destination(*t, index),
                         progress: &self.targets[*t],
                         mount: self.target_mounts[*t].as_ref(),
                     })
@@ -316,7 +325,7 @@ impl Session {
             self.log(Level::Note, format!("{name} 已重新接上，继续拷贝"));
             for (index, results) in work.results.iter_mut().enumerate() {
                 // Best effort: these are never taken for finished files.
-                let _ = remove_leftovers(&self.target_roots[target].join(&self.files[index].relative));
+                let _ = remove_leftovers(&self.destination(target, index));
                 let bytes = self.files[index].bytes;
                 let before = results.len();
                 results.retain(|(t, outcome)| {
@@ -381,15 +390,10 @@ impl Session {
     fn conclude(&self, work: Work) {
         // Nobody could check the last files of a target that never came back.
         let unconfirmed = work.offline.contains(&true);
-        let unflushed = work.unflushed;
         let elapsed = self.started.elapsed();
         let unfinished_files =
             (0..self.files.len()).filter(|i| !matches!(self.file_phase(*i), Phase::Done | Phase::Failed)).count();
-        let bytes_processed = (0..self.files.len())
-            .filter(|i| matches!(self.file_phase(*i), Phase::Done | Phase::Failed))
-            .map(|i| self.files[i].bytes)
-            .sum();
-        let outcomes: Vec<FileCopyOutcome> = work.results.into_iter().flatten().map(|(_, o)| o).collect();
+        let outcomes: Vec<&FileCopyOutcome> = work.results.iter().flatten().map(|(_, o)| o).collect();
         let count = |status| outcomes.iter().filter(|o| o.status == status).count();
         let already_there = outcomes.iter().filter(|o| matches!(o.placed, Placed::AlreadyThere(_))).count();
         let renamed = outcomes.iter().filter(|o| matches!(o.placed, Placed::Renamed(_))).count();
@@ -401,43 +405,25 @@ impl Session {
             unfinished: unfinished_files,
             unreadable: self.unreadable.len(),
             target_missing: unconfirmed,
-            unflushed,
+            unflushed: work.unflushed,
             changed: if interrupted { None } else { self.changes_since_scan() },
             disks: self.backup_disks(),
         });
-        let input = AuditReportInput {
-            source_root: self.source_root.clone(),
-            target_roots: self.target_roots.clone(),
-            total_source_files: self.files.len(),
-            total_target_jobs: self.files.len() * self.target_roots.len(),
-            succeeded_jobs: count(FileCopyStatus::Succeeded),
-            failed_jobs: count(FileCopyStatus::FailedAndSkipped),
-            bytes_processed,
-            elapsed,
-            outcomes,
-            unfinished_files,
-            unreadable: self.unreadable.clone(),
-            conclusion: format!("{}（{}）", verdict.title, verdict.detail),
-        };
-        // Every target gets the report. The source card is never written to.
-        let mut report = Err("没有可用的目标".to_string());
-        for (root, mount) in self.target_roots.iter().zip(&self.target_mounts) {
-            if !online(mount) {
-                self.log(Level::Bad, format!("{} 已断开，报告没有存到这块盘", name_of(root)));
-                continue;
-            }
-            match write_audit_report(&root.join(REPORT_DIR), &input) {
-                Ok(paths) if report.is_err() => report = Ok(paths.markdown),
-                Ok(_) => {}
-                Err(err) => {
-                    self.log(Level::Bad, format!("{}：报告导出失败：{err}", root.display()));
-                    if report.is_err() {
-                        report = Err(err.to_string());
-                    }
-                }
+        let ended = history::now();
+        let reachable: Vec<usize> = (0..self.target_roots.len()).filter(|t| online(&self.target_mounts[*t])).collect();
+        for target in (0..self.target_roots.len()).filter(|t| !reachable.contains(t)) {
+            self.log(Level::Bad, format!("{} 已断开，报告和清单没有存到这块盘", self.target_name(target)));
+        }
+        let stem = self.report_stem(ended, &reachable);
+        let mut notes = self.unreadable.iter().map(|place| format!("读不了，没有拷贝：{place}")).collect::<Vec<_>>();
+        for target in &reachable {
+            for problem in self.write_lists(*target, &stem, ended, &work) {
+                self.log(Level::Bad, problem.clone());
+                notes.push(problem);
             }
         }
-        self.remember(&verdict, report.as_ref().ok());
+        let report = self.write_reports(&reachable, &stem, &self.copy_report(ended, elapsed, &verdict, notes, &work));
+        self.remember(ended, &verdict, report.as_ref().ok());
         *self.finish.lock().unwrap() = Some(Finish {
             // Cancelling after the last file has nothing left to interrupt.
             interrupted,
@@ -447,6 +433,217 @@ impl Session {
             report,
             verdict,
         });
+    }
+
+    /// "2026-12-23 09-05 EOS_DIGITAL"
+    fn report_stem(&self, ended: u64, targets: &[usize]) -> String {
+        let folders: Vec<PathBuf> = targets.iter().map(|t| self.target_roots[*t].join(REPORT_DIR)).collect();
+        let kind = if self.is_recheck() { " 复查" } else { "" };
+        let wanted = format!("{} {}{kind}", history::local_time(ended).replace(':', "-"), name_of(&self.source_root));
+        report::free_stem(&folders, &wanted)
+    }
+
+    /// Saves the list for later checks, and the ASC MHL if wanted. Returns what went wrong.
+    fn write_lists(&self, target: usize, stem: &str, ended: u64, work: &Work) -> Vec<String> {
+        let root = &self.target_roots[target];
+        let name = self.target_name(target);
+        let mut files = Vec::new();
+        for (index, results) in work.results.iter().enumerate() {
+            let Some((_, outcome)) = results.iter().find(|(t, _)| *t == target) else { continue };
+            let (Some(hash), Ok(path)) = (&outcome.hash, outcome.destination.strip_prefix(root)) else { continue };
+            // An ASC MHL that came with the source gets longer below.
+            if path.components().any(|c| c.as_os_str() == "ascmhl") {
+                continue;
+            }
+            let file = &self.files[index];
+            files.push(manifest::Entry {
+                path: path.to_path_buf(),
+                bytes: file.bytes,
+                modified: file.modified.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+                blake3: hash.blake3.clone(),
+                xxh128: hash.xxh128.clone(),
+            });
+        }
+        // Two files of the card can share one copy when their content is the same.
+        files.sort_by(|a: &manifest::Entry, b| a.path.cmp(&b.path));
+        files.dedup_by(|a, b| a.path == b.path);
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let mut problems = Vec::new();
+        if self.arrangement.mhl {
+            let folder = &self.arrangement.folder;
+            let entries: Vec<mhl::Entry> = files
+                .iter()
+                .filter_map(|f| {
+                    let modified = f.modified.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+                    let relative = f.path.strip_prefix(folder).ok()?.to_path_buf();
+                    Some(mhl::Entry { relative, bytes: f.bytes, modified, xxh128: f.xxh128.clone() })
+                })
+                .collect();
+            let version = env!("CARGO_PKG_VERSION");
+            if let Err(err) = mhl::write_generation(&root.join(folder), &entries, version, SystemTime::now()) {
+                problems.push(format!("{name}：ASC MHL 没有存上：{err}"));
+            }
+        }
+        let list = Manifest { created: ended, source: name_of(&self.source_root), files };
+        if let Err(err) = manifest::save(&root.join(REPORT_DIR).join(format!("{stem}.json")), &list) {
+            problems.push(format!("{name}：清单没有存上，以后不能复查：{err}"));
+        }
+        problems
+    }
+
+    /// Every target gets the report. The source card is never written to.
+    fn write_reports(&self, targets: &[usize], stem: &str, content: &Report) -> Result<PathBuf, String> {
+        let mut first = Err("没有可用的目标".to_string());
+        for target in targets {
+            let name = self.target_name(*target);
+            match report::write(&self.target_roots[*target].join(REPORT_DIR), stem, content) {
+                Ok((path, problem)) => {
+                    if let Some(err) = problem {
+                        self.log(Level::Bad, format!("{name}：PDF 报告没有存上，只有文本版：{err}"));
+                    }
+                    if first.is_err() {
+                        first = Ok(path);
+                    }
+                }
+                Err(err) => {
+                    self.log(Level::Bad, format!("{name}：报告导出失败：{err}"));
+                    if first.is_err() {
+                        first = Err(err.to_string());
+                    }
+                }
+            }
+        }
+        first
+    }
+
+    fn copy_report(&self, ended: u64, elapsed: Duration, verdict: &Verdict, notes: Vec<String>, work: &Work) -> Report {
+        let lines = (0..self.files.len()).map(|index| {
+            let results = &work.results[index];
+            let remarks: Vec<String> = results
+                .iter()
+                .filter_map(|(target, outcome)| {
+                    let name = self.target_name(*target);
+                    let file = outcome.destination.file_name().unwrap_or_default().to_string_lossy();
+                    match (&outcome.last_error, &outcome.placed) {
+                        (Some(err), _) => Some(format!("{name}：{err}")),
+                        (None, Placed::Renamed(_)) => Some(format!("{name}：有同名的不同文件，另存为 {file}")),
+                        (None, Placed::AlreadyThere(_)) => Some(format!("{name}：已有相同内容")),
+                        (None, Placed::Copied) => None,
+                    }
+                })
+                .collect();
+            let hash = results.iter().find_map(|(_, o)| o.hash.as_ref());
+            let remark = remarks.join("；");
+            self.line(index, &self.arrangement.destinations[index], hash.map(|h| h.blake3.clone()), remark)
+        });
+        let lines = lines.collect();
+        let targets: Vec<String> = self.target_roots.iter().map(|t| t.display().to_string()).collect();
+        let mut facts = vec![
+            ("数据源".to_string(), self.source_root.display().to_string()),
+            ("目标".to_string(), targets.join("、")),
+        ];
+        if self.arrangement.folder != Path::new("") {
+            facts.push(("文件夹".to_string(), self.arrangement.folder.display().to_string()));
+        }
+        facts.extend(self.common_facts(ended, elapsed));
+        Report { title: "GuardianCopy 拷卡报告".to_string(), verdict: verdict.clone(), facts, notes, lines }
+    }
+
+    fn common_facts(&self, ended: u64, elapsed: Duration) -> Vec<(String, String)> {
+        let count = |phase| (0..self.files.len()).filter(|i| self.file_phase(*i) == phase).count();
+        let (done, failed) = (count(Phase::Done), count(Phase::Failed));
+        let left = self.files.len() - done - failed;
+        let secs = elapsed.as_secs();
+        vec![
+            ("文件".to_string(), format!("{} 个，{}", self.files.len(), bytes_text(self.total_bytes))),
+            ("结果".to_string(), format!("通过 {done}，失败 {failed}，未完成 {left}")),
+            ("完成时间".to_string(), history::local_time(ended)),
+            ("用时".to_string(), format!("{} 分 {} 秒", secs / 60, secs % 60)),
+            ("校验方式".to_string(), "从硬盘回读，比对 BLAKE3".to_string()),
+        ]
+    }
+
+    fn line(&self, index: usize, path: &Path, blake3: Option<String>, remark: String) -> Line {
+        let (status, tone) = match self.file_phase(index) {
+            Phase::Done => ("已校验", None),
+            Phase::Failed => ("失败", Some(Tone::Bad)),
+            _ => ("未完成", Some(Tone::Warn)),
+        };
+        let blake3 = blake3.unwrap_or_default();
+        Line { status, tone, path: path.display().to_string(), bytes: self.files[index].bytes, blake3, remark }
+    }
+
+    /// Reads every listed file from the disk again and compares it with its saved hash.
+    fn run_recheck(&self, expected: &Expected) {
+        for problem in &expected.broken {
+            self.log(Level::Bad, format!("清单有问题：{problem}"));
+        }
+        let progress = &self.targets[0];
+        let mut problems = vec![String::new(); self.files.len()];
+        for (index, file) in self.files.iter().enumerate() {
+            self.active.store(index, Ordering::Relaxed);
+            progress.rewind(Phase::Verifying);
+            let path = self.source_root.join(&file.relative);
+            let count = |bytes| progress.add_verified(bytes);
+            let problem = match hash_file(&path, DEFAULT_BLOCK_SIZE, &self.cancel, count) {
+                Ok(hash) if hash.blake3 == expected.hashes[index] => None,
+                Ok(_) => Some("内容和拷贝时不一样".to_string()),
+                Err(PipelineError::Cancelled) => {
+                    progress.rewind(Phase::Cancelled);
+                    break;
+                }
+                Err(_) if !online(&self.source_mount) => {
+                    self.log(Level::Bad, format!("{} 已断开，复查停止", name_of(&self.source_root)));
+                    progress.rewind(Phase::Offline);
+                    break;
+                }
+                Err(err) if err.is_missing() => Some("文件不见了".to_string()),
+                Err(err) => Some(err.to_string()),
+            };
+            let phase = if problem.is_none() { Phase::Done } else { Phase::Failed };
+            progress.settle(phase, file.bytes);
+            self.set_file_phase(index, phase);
+            match problem {
+                None => self.log(Level::Good, file.relative.display().to_string()),
+                Some(problem) => {
+                    self.log(Level::Bad, format!("{}：{problem}", file.relative.display()));
+                    problems[index] = problem;
+                }
+            }
+        }
+
+        let elapsed = self.started.elapsed();
+        let unfinished = self.files.len() - progress.succeeded() - progress.failed();
+        let verdict = judge_recheck(&Recheck {
+            name: name_of(&self.source_root),
+            files: self.files.len(),
+            damaged: progress.failed(),
+            unfinished,
+            unlisted: expected.unlisted,
+            broken_lists: expected.broken.len(),
+        });
+        let ended = history::now();
+        let lines = problems.into_iter().enumerate().map(|(index, problem)| {
+            let hash = Some(expected.hashes[index].clone());
+            self.line(index, &self.files[index].relative, hash, problem)
+        });
+        let mut facts = vec![("备份".to_string(), self.source_root.display().to_string())];
+        facts.extend(self.common_facts(ended, elapsed));
+        let content = Report {
+            title: "GuardianCopy 复查报告".to_string(),
+            verdict: verdict.clone(),
+            facts,
+            notes: expected.broken.clone(),
+            lines: lines.collect(),
+        };
+        let reachable: &[usize] = if online(&self.source_mount) { &[0] } else { &[] };
+        let report = self.write_reports(reachable, &self.report_stem(ended, reachable), &content);
+        self.remember(ended, &verdict, report.as_ref().ok());
+        let interrupted = unfinished > 0;
+        *self.finish.lock().unwrap() =
+            Some(Finish { interrupted, elapsed, already_there: 0, renamed: 0, report, verdict });
     }
 
     fn copies_whole_volume(&self) -> bool {
@@ -472,12 +669,22 @@ impl Session {
         disks.len()
     }
 
-    fn remember(&self, verdict: &Verdict, report: Option<&PathBuf>) {
+    fn remember(&self, ended: u64, verdict: &Verdict, report: Option<&PathBuf>) {
         let Some(path) = &self.history else { return };
+        let first_file =
+            self.files.first().filter(|_| !self.is_recheck() && self.copies_whole_volume()).map(SourceFile::fingerprint);
+        if let Some(first) = &first_file {
+            let done = (0..self.files.len()).filter(|i| self.file_phase(*i) == Phase::Done);
+            let done = done.map(|i| self.files[i].fingerprint()).collect();
+            if let Err(err) = history::add_copied_files(path, first, done) {
+                self.log(Level::Note, format!("没能记下哪些文件拷过：{err}"));
+            }
+        }
+        let values = &self.arrangement.values;
         let record = Record {
-            ended: history::now(),
+            ended,
             source: name_of(&self.source_root),
-            first_file: self.files.first().filter(|_| self.copies_whole_volume()).map(SourceFile::fingerprint),
+            first_file,
             files: self.files.len(),
             bytes: self.total_bytes,
             targets: self.target_roots.clone(),
@@ -485,6 +692,10 @@ impl Session {
             safety: verdict.safety,
             detail: verdict.detail.clone(),
             report: report.cloned(),
+            date: values.date.clone(),
+            project: values.project.clone(),
+            card: values.card.clone(),
+            recheck: self.is_recheck(),
         };
         if let Err(err) = history::append(path, &record) {
             self.log(Level::Bad, format!("拷卡记录没有存上：{err}"));
@@ -553,105 +764,6 @@ fn name_of(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Lists every file under `root`. `keep_going` gets the running file count and size;
-/// returning `false` abandons the scan. Only an unreadable `root` is an error: anything else
-/// that cannot be read is listed, so that the rest can still be copied.
-pub fn scan(root: &Path, mut keep_going: impl FnMut(usize, u64) -> bool) -> std::io::Result<Option<Scan>> {
-    let mut found = Scan::default();
-    let mut bytes = 0_u64;
-    let mut stack = vec![root.to_path_buf()];
-
-    while let Some(current) = stack.pop() {
-        if !keep_going(found.files.len(), bytes) {
-            return Ok(None);
-        }
-        let relative = |path: &Path| path.strip_prefix(root).unwrap_or(path).to_path_buf();
-        let entries = match fs::read_dir(&current) {
-            Ok(entries) => entries,
-            Err(err) if current == root => return Err(err),
-            Err(err) => {
-                found.unreadable.push(format!("{}（{err}）", relative(&current).display()));
-                continue;
-            }
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    // The listing broke off, so nobody knows what else is in there.
-                    found.unreadable.push(format!("{} 的部分内容（{err}）", relative(&current).display()));
-                    break;
-                }
-            };
-            let path = entry.path();
-            let details = entry.file_type().and_then(|kind| {
-                let meta = if kind.is_file() { Some(entry.metadata()?) } else { None };
-                Ok((kind, meta))
-            });
-            match details {
-                Err(err) => found.unreadable.push(format!("{}（{err}）", relative(&path).display())),
-                Ok((kind, _)) if kind.is_dir() => {
-                    let name = entry.file_name();
-                    let system = SYSTEM_DIRS.iter().any(|d| name == *d);
-                    if !(current == root && (system || name == REPORT_DIR)) {
-                        stack.push(path);
-                    }
-                }
-                Ok((_, Some(meta))) => {
-                    bytes += meta.len();
-                    let modified = meta.modified().ok();
-                    found.files.push(SourceFile { relative: relative(&path), bytes: meta.len(), modified });
-                }
-                Ok(_) => {}
-            }
-        }
-    }
-
-    found.files.sort_by(|a, b| a.relative.cmp(&b.relative));
-    let companions: Vec<bool> = found.files.iter().map(|f| is_companion(root, f)).collect();
-    let mut left_out = companions.iter();
-    found.files.retain(|_| !left_out.next().unwrap_or(&false));
-    found.companions = companions.len() - found.files.len();
-    Ok(Some(found))
-}
-
-/// On drives without extended attributes macOS keeps them in a `._name` file next to `name`.
-/// It writes the same files on the target by itself, so copying them only causes clashes.
-fn is_companion(root: &Path, file: &SourceFile) -> bool {
-    const APPLE_DOUBLE: [u8; 4] = [0, 5, 0x16, 7];
-    let Some(owner) = file.relative.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("._")) else {
-        return false;
-    };
-    // Folders have them too.
-    let owner = root.join(&file.relative).with_file_name(owner);
-    let mut magic = [0; 4];
-    owner.symlink_metadata().is_ok()
-        && fs::File::open(root.join(&file.relative)).and_then(|mut f| f.read_exact(&mut magic)).is_ok()
-        && magic == APPLE_DOUBLE
-}
-
-/// A quick look at the first and last file, to notice that a card was swapped for a similar one.
-pub fn looks_unchanged(root: &Path, files: &[SourceFile]) -> bool {
-    files.first().into_iter().chain(files.last()).all(|file| {
-        fs::symlink_metadata(root.join(&file.relative))
-            .is_ok_and(|meta| meta.len() == file.bytes && meta.modified().ok() == file.modified)
-    })
-}
-
-fn find<'a>(list: &'a [SourceFile], file: &SourceFile) -> Option<&'a SourceFile> {
-    list.binary_search_by(|f| f.relative.cmp(&file.relative)).ok().map(|i| &list[i])
-}
-
-/// How many files of `before` are not in `after` as they were. Both are sorted by path.
-fn missing_or_changed(before: &[SourceFile], after: &[SourceFile]) -> usize {
-    before.iter().filter(|f| find(after, f) != Some(*f)).count()
-}
-
-/// How many files were added, removed or changed between two scans.
-fn differences(before: &[SourceFile], after: &[SourceFile]) -> usize {
-    missing_or_changed(before, after) + after.iter().filter(|f| find(before, f).is_none()).count()
-}
-
 /// Copying a folder onto itself would truncate the originals, and a target inside the source
 /// would end up in the next scan, so both are refused.
 pub fn target_inside_source(source: &Path, target: &Path) -> bool {
@@ -662,6 +774,7 @@ pub fn target_inside_source(source: &Path, target: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::source::looks_unchanged;
     use crate::core::verdict::Safety;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -733,7 +846,7 @@ mod tests {
         let root = temp_dir("unreadable");
         fs::create_dir_all(root.join("locked")).unwrap();
         fs::write(root.join("1.NEF"), b"x").unwrap();
-        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
         let found = scan(&root, |_, _| true).unwrap().unwrap();
         fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(found.files.len(), 1);
@@ -764,13 +877,49 @@ mod tests {
         assert!(!looks_unchanged(&source, &files));
         assert_eq!(changed, Some(2));
         assert_eq!(finish.verdict.safety, Safety::Unsafe);
-        let report = fs::read_to_string(finish.report.unwrap()).unwrap();
+        let report = fs::read_to_string(finish.report.unwrap().with_extension("txt")).unwrap();
         assert!(report.contains(&finish.verdict.title));
 
         let records = history::load(&history).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!((records[0].files, records[0].safety), (1, Safety::Unsafe));
         assert_eq!(records[0].first_file, None);
+    }
+
+    #[test]
+    fn an_arranged_copy_can_be_checked_again_later() {
+        let (source, target) = (temp_dir("again_src"), temp_dir("again_dst"));
+        for i in 1..=4 {
+            fs::write(source.join(format!("{i}.NEF")), format!("photo {i}")).unwrap();
+        }
+        let files = scan_all(&source);
+        let mut session = Session::new(source.clone(), vec![target.clone()], Arc::clone(&files), Vec::new());
+        let folder = PathBuf::from("2026/婚礼");
+        session.arrangement = Arrangement {
+            destinations: Arc::new(files.iter().map(|f| folder.join(&f.relative)).collect()),
+            folder: folder.clone(),
+            mhl: true,
+            ..Default::default()
+        };
+        session.run();
+        assert!(target.join("2026/婚礼/1.NEF").exists() && target.join("2026/婚礼/ascmhl/ascmhl_chain.xml").exists());
+
+        let check = || {
+            let session = Session::recheck(target.clone(), manifest::expected(&target, || true).unwrap().unwrap());
+            session.run();
+            let finish = session.finish().unwrap();
+            assert!(!finish.interrupted && finish.report.is_ok(), "{finish:?}");
+            (session.targets[0].succeeded(), session.targets[0].failed(), finish.verdict)
+        };
+        let (good, bad, verdict) = check();
+        assert_eq!((good, bad, verdict.safety), (4, 0, Safety::Safe));
+        assert!(!verdict.detail.contains("不在清单"), "{}", verdict.detail);
+
+        // One damaged without a change of size, one lost.
+        fs::write(target.join("2026/婚礼/2.NEF"), b"photo X").unwrap();
+        fs::remove_file(target.join("2026/婚礼/3.NEF")).unwrap();
+        let (good, bad, verdict) = check();
+        assert_eq!((good, bad, verdict.safety), (2, 2, Safety::Unsafe));
     }
 
     #[test]
@@ -798,26 +947,6 @@ mod tests {
         assert_eq!((session.targets[0].succeeded(), session.file_phase(0)), (0, Phase::Pending));
     }
 
-    #[test]
-    fn only_real_companion_files_are_left_out() {
-        let root = temp_dir("companions");
-        fs::create_dir_all(root.join("DCIM")).unwrap();
-        for (name, content) in [
-            ("1.NEF", &b"photo"[..]),
-            ("._1.NEF", &[0, 5, 0x16, 7, 0, 2]),
-            ("._DCIM", &[0, 5, 0x16, 7, 0, 2]),
-            ("2.NEF", b"photo"),
-            ("._2.NEF", b"not one"),
-            ("._3.NEF", &[0, 5, 0x16, 7, 0, 2]),
-        ] {
-            fs::write(root.join(name), content).unwrap();
-        }
-        let found = scan(&root, |_, _| true).unwrap().unwrap();
-        let names: Vec<_> = found.files.iter().map(|f| f.relative.to_str().unwrap()).collect();
-        assert_eq!(names, ["._2.NEF", "._3.NEF", "1.NEF", "2.NEF"]);
-        assert_eq!(found.companions, 2);
-    }
-
     fn hdiutil(args: &[&str]) {
         let done = std::process::Command::new("hdiutil").args(args).output().unwrap();
         assert!(done.status.success(), "{args:?}: {}", String::from_utf8_lossy(&done.stderr));
@@ -829,13 +958,14 @@ mod tests {
     #[ignore]
     fn goes_on_after_the_target_and_then_the_card_were_unplugged() {
         let work = temp_dir("unplug");
+        let file_system = std::env::var("GUARDIANCOPY_TEST_FS").unwrap_or("ExFAT".into());
         let volume = |name: &str| PathBuf::from("/Volumes").join(format!("GC{name}{}", std::process::id()));
         let image = |name: &str| work.join(format!("{name}.dmg")).display().to_string();
         let attach = |name: &str| hdiutil(&["attach", "-nobrowse", &image(name)]);
         let detach = |name: &str| hdiutil(&["detach", "-force", volume(name).to_str().unwrap()]);
         for name in ["CARD", "DISK"] {
             let label = volume(name).file_name().unwrap().to_string_lossy().into_owned();
-            hdiutil(&["create", "-size", "400m", "-fs", "ExFAT", "-volname", &label, &image(name)]);
+            hdiutil(&["create", "-size", "400m", "-fs", &file_system, "-volname", &label, &image(name)]);
             if name == "CARD" {
                 // Another card that the system cannot tell from this one.
                 fs::copy(image("CARD"), image("OTHER")).unwrap();

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::core::progress::{Phase, TargetProgress};
-use crate::core::stream_engine::{hash_file_buffered_while, StreamEngineError};
+use crate::core::stream_engine::{hash_file_buffered_while, FileHash, FileHasher, StreamEngineError};
 use crate::core::uncached;
 
 pub const DEFAULT_CHANNEL_DEPTH: usize = 4;
@@ -80,10 +80,10 @@ enum Message {
     Block(Arc<Vec<u8>>),
     /// The whole source was read; this is its hash. A channel that closes without it means
     /// the source could not be read to the end.
-    End(Arc<str>),
+    End(Arc<FileHash>),
 }
 
-/// Copies `source` to all jobs and reads each copy back. The results are in the order of `jobs`.
+/// Copies `source` to all jobs and reads each copy back. The hashes are in the order of `jobs`.
 pub fn copy_and_verify(
     source: &Path,
     source_len: u64,
@@ -91,7 +91,7 @@ pub fn copy_and_verify(
     block_size: usize,
     channel_depth: usize,
     cancel: &AtomicBool,
-) -> Vec<Result<(), PipelineError>> {
+) -> Vec<Result<FileHash, PipelineError>> {
     thread::scope(|scope| {
         let mut channels = Vec::with_capacity(jobs.len());
         let mut writers = Vec::with_capacity(jobs.len());
@@ -105,10 +105,10 @@ pub fn copy_and_verify(
             .into_iter()
             .map(|writer| match (writer.join(), &read) {
                 (Err(_), _) => Err(PipelineError::ThreadPanic),
-                (Ok(Ok(true)), _) => Ok(()),
+                (Ok(Ok(Some(hash))), _) => Ok(hash),
                 (Ok(Err(err)), _) => Err(err),
-                (Ok(Ok(false)), Err(PipelineError::Source(err))) => Err(PipelineError::Source(Arc::clone(err))),
-                (Ok(Ok(false)), _) => Err(PipelineError::Cancelled),
+                (Ok(Ok(None)), Err(PipelineError::Source(err))) => Err(PipelineError::Source(Arc::clone(err))),
+                (Ok(Ok(None)), _) => Err(PipelineError::Cancelled),
             })
             .collect()
     })
@@ -134,7 +134,7 @@ fn read_source(
     };
 
     let mut file = uncached::open(source).map_err(source_error)?;
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = FileHasher::default();
     let mut total = 0_u64;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -160,18 +160,18 @@ fn read_source(
         let message = format!("应有 {source_len} 字节，只读到 {total} 字节");
         return Err(source_error(std::io::Error::other(message)));
     }
-    let hash: Arc<str> = hasher.finalize().to_hex().as_str().into();
+    let hash = Arc::new(hasher.finish());
     send_all(&|| Message::End(Arc::clone(&hash)));
     Ok(())
 }
 
-/// `Ok(false)` when the source ended early.
+/// `Ok(None)` when the source ended early.
 fn write_and_verify(
     job: &CopyJob,
     receiver: Receiver<Message>,
     block_size: usize,
     cancel: &AtomicBool,
-) -> Result<bool, PipelineError> {
+) -> Result<Option<FileHash>, PipelineError> {
     job.progress.begin_attempt();
     let mut file: File = uncached::create_new(job.destination)?;
     let source_hash = loop {
@@ -184,7 +184,7 @@ fn write_and_verify(
                 job.progress.add_written(block.len() as u64);
             }
             Ok(Message::End(hash)) => break hash,
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(None),
         }
     };
     uncached::flush_to_disk(&file)?;
@@ -192,10 +192,10 @@ fn write_and_verify(
 
     job.progress.set_phase(Phase::Verifying);
     let copy_hash = hash_file(job.destination, block_size, cancel, |bytes| job.progress.add_verified(bytes))?;
-    if *source_hash != *copy_hash {
+    if *source_hash != copy_hash {
         return Err(PipelineError::HashMismatch);
     }
-    Ok(true)
+    Ok(Some(copy_hash))
 }
 
 pub fn hash_file(
@@ -203,12 +203,12 @@ pub fn hash_file(
     block_size: usize,
     cancel: &AtomicBool,
     on_bytes: impl Fn(u64),
-) -> Result<String, PipelineError> {
+) -> Result<FileHash, PipelineError> {
     hash_file_buffered_while(path, block_size, |bytes| {
         on_bytes(bytes);
         !cancel.load(Ordering::Relaxed)
     })
-    .map(|result| result.blake3_hex)
+    .map(|result| result.hash)
     .map_err(|err| match err {
         StreamEngineError::InvalidBlockSize { provided } => PipelineError::InvalidBlockSize { provided },
         StreamEngineError::Io(err) => PipelineError::Io(err),
@@ -231,7 +231,7 @@ mod tests {
         (dir.join("source"), dir)
     }
 
-    fn copy(source: &Path, length: u64, destinations: &[PathBuf], cancel: bool) -> Vec<Result<(), PipelineError>> {
+    fn copy(source: &Path, length: u64, destinations: &[PathBuf], cancel: bool) -> Vec<Result<FileHash, PipelineError>> {
         let progress = TargetProgress::default();
         let jobs: Vec<CopyJob> =
             destinations.iter().map(|d| CopyJob { destination: d, progress: &progress }).collect();

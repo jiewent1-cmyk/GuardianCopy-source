@@ -1,177 +1,75 @@
 # GuardianCopy
 
-GuardianCopy is an industrial-grade secure memory card copy tool (Rust + Slint) focused on:
+GuardianCopy (卫士拷贝) copies camera cards to several disks at once on a Mac, checks every copy, and tells you whether the card may be formatted. Written in Rust with a Slint interface in Chinese.
 
-- **Absolute data integrity** (Write-Verify closed loop)
-- **High-throughput concurrent transfer**
-- **Strong robustness under unstable hardware conditions**
+Download: <https://jiewent1-cmyk.github.io/GuardianCopy/>
 
----
+## What it does
 
-## 1. Technical Advantages
+**Copying**
 
-- **End-to-end integrity loop**: read hash -> write -> read-back hash verification, preventing silent corruption after write.
-- **High-speed hashing**: uses `BLAKE3`, which is parallel-friendly and significantly faster than legacy hash algorithms.
-- **Concurrent pipeline architecture**: Reader/Writer decoupling reduces I/O stalls and improves device utilization.
-- **Resilience and fault tolerance**: retries failed jobs, skips damaged files without stopping the full batch, and exports auditable reports.
-- **Independent per-target verification**: in one-to-many backup, each destination is processed and verified independently.
-- **Native GUI + live dashboard**: real-time speed, ETA, hash status, error count, and CLI-style progress view.
-- **Safe cancellation**: supports graceful interruption during execution to avoid inconsistent task state.
+- Reads the card once and writes to all targets at the same time.
+- Reads every copy back from the disk, bypassing the memory cache, and compares BLAKE3 hashes. A file only gets its final name after it matched.
+- Never overwrites: a different file with the same name is kept, and the new one gets a number.
+- Waits when a disk or the card is unplugged and goes on when it is back. A different card in the same slot is refused.
+- Refuses to start when a target is too small, and keeps the Mac awake during a task.
+- Takes several cards in a queue: click another card while one is being copied.
 
----
+**The answer after each card**
 
-## 2. Implemented Features
+- Green, *may be formatted*: the whole card is verified on at least two different physical disks.
+- Yellow: there is only one backup, or only a folder of the card was copied.
+- Red: something failed, could not be read, or changed during the copy.
 
-- Write-Verify workflow (BLAKE3)
-- Multi-thread producer-consumer pipeline
-- Retry + failed-file skip mechanism (default: 3 retries)
-- One-to-many parallel copy (independent target verification)
-- Basic metadata sync (access time / modified time)
-- Real-time GUI dashboard (speed, ETA, hash status, error count)
-- CLI-style live progress bar display
-- Cancel button (safe cancellation)
-- Automatic audit report export (Markdown/TXT)
+**Arranging**
 
----
+- Folder templates such as `{日期}/{项目}/{相机}_{卡号}`. The camera is read from the photos and cards are numbered automatically.
+- Renaming of photos. RAW, JPEG and sidecar files of one shot keep the same name. Videos are never renamed.
+- Presets for rules and targets.
 
-## 3. Project Structure
+**Checking later**
 
-```text
-src/
-  main.rs                 # GUI event binding, task orchestration, live status updates
-  core/
-    stream_engine.rs      # Chunked read + incremental BLAKE3 hashing
-    pipeline.rs           # Producer-consumer pipeline (cancelable)
-    resilient.rs          # Retry/skip/parallel target execution strategy
-    metadata.rs           # Basic file metadata sync (atime/mtime)
-    report.rs             # Audit report generator (.md / .txt)
-ui/
-  main_window.slint       # Advanced GUI layout + dashboard
-scripts/
-  build-mac-dmg.sh        # macOS .app/.dmg packaging script (with hdiutil fallback)
-```
+- Every target gets a folder `GuardianCopy 报告` with a PDF, a text file and a JSON list of all hashes.
+- *复查备份* reads an old backup again and finds damaged and missing files.
+- Optional [ASC MHL](https://github.com/ascmitc/mhl) with XXH128, for film workflows.
 
----
+## Requirements
 
-## 4. Environment Setup
+macOS 11 or later. Built and tested on Apple silicon only. The code uses macOS system calls, so it does not build for Windows or Linux.
 
-## 4.1 macOS (Recommended for development)
-
-### Step 1: Install Rust toolchain
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"
-rustc --version
-cargo --version
-```
-
-### Step 2: Install system build tools
+## Building
 
 ```bash
 xcode-select --install
-```
-
-### Step 3: Clone and prepare project
-
-```bash
-git clone <your-repo-url>
-cd GuardianCopy
-cargo check
-```
-
-### Step 4: Run GUI app
-
-```bash
-cargo run
-```
-
----
-
-## 4.2 Windows (Run and development)
-
-### Step 1: Install Rust
-
-- Install [Rustup](https://rustup.rs/)
-- Use **MSVC toolchain** (default)
-
-### Step 2: Install C++ build environment
-
-- Install Visual Studio Build Tools with C++ workload
-
-### Step 3: Clone and run
-
-```powershell
-git clone <your-repo-url>
-cd GuardianCopy
-cargo check
-cargo run
-```
-
----
-
-## 5. GUI Usage
-
-1. Select a **source path** (directory)
-2. Add one or multiple **destination paths**
-3. Click **Start Copy**
-4. Monitor the live dashboard:
-   - Status / speed / ETA
-   - Hash match and failure counters
-   - CLI-style progress line
-5. Click **Cancel Copy** to stop safely
-
----
-
-## 6. Audit Report Output
-
-After each task, reports are automatically generated at:
-
-`<source-directory>/.guardiancopy-reports/`
-
-Generated files:
-
-- `audit_report_<timestamp>.md`
-- `audit_report_<timestamp>.txt`
-
-Reports include task summary, per-target outcomes, failure reasons, elapsed time, and throughput.
-
----
-
-## 7. Verification and Quality Checks
-
-```bash
-cargo check
-cargo test
-```
-
----
-
-## 8. macOS Packaging (DMG)
-
-Built-in script:
-
-```bash
+cargo test --release
+cargo run --release
 ./scripts/build-mac-dmg.sh
 ```
 
-Outputs:
+The script needs `cargo install cargo-bundle` and writes to `dist/`.
 
-- `.app`: `target/release/bundle/osx/GuardianCopy.app`
-- `.dmg`: `dist/GuardianCopy-mac.dmg`
+`cargo test --release -- --ignored` runs the slow test, which mounts disk images and unplugs them in the middle of a copy. It needs about 1 GB of free space.
 
-Notes:
+`cargo run --release --features devtools -- --source DIR --target DIR --start` drives the window from the command line. Set `GUARDIANCOPY_HISTORY` to a file elsewhere to keep such runs out of your own history.
 
-- If `create-dmg` is installed, the script generates a styled installer disk.
-- Otherwise, it automatically falls back to `hdiutil` to generate a standard DMG.
+## Source layout
 
----
+```text
+src/main.rs             window, queue, settings
+src/session.rs          one task: copying, waiting for drives, conclusion, re-checking
+src/core/
+  source.rs             scanning a card and comparing file lists
+  pipeline.rs           one reader, one writer and verifier per target
+  placement.rs          free names, temporary files, final rename
+  resilient.rs          retries, telling a bad file from an unplugged drive
+  volumes.rs            volumes, physical disks, free space
+  layout.rs, camera.rs  folder and file name templates
+  verdict.rs            may the card be formatted?
+  manifest.rs           hash lists on the targets
+  report.rs, pdf.rs     reports
+  mhl.rs                ASC MHL
+  history.rs, settings.rs
+ui/                     Slint interface
+```
 
-## 9. Tech Stack
-
-- Core language: Rust
-- GUI: Slint
-- Hashing: BLAKE3
-- Metadata handling: filetime
-- Concurrency model: multi-thread + bounded-channel producer-consumer pipeline
-
+History and settings are kept in `~/Library/Application Support/GuardianCopy/`.

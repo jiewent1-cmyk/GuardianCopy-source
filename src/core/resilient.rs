@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::core::pipeline::{PipelineError, DEFAULT_CHANNEL_DEPTH};
 use crate::core::placement::{place_file, Placed, Wanted};
 use crate::core::progress::{Phase, TargetProgress};
-use crate::core::stream_engine::DEFAULT_BLOCK_SIZE;
+use crate::core::stream_engine::{FileHash, DEFAULT_BLOCK_SIZE};
 use crate::core::volumes::Mount;
 
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
@@ -30,6 +30,8 @@ pub struct FileCopyOutcome {
     pub status: FileCopyStatus,
     pub attempts: u32,
     pub last_error: Option<String>,
+    /// Set when the copy is there and matches.
+    pub hash: Option<FileHash>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +77,7 @@ pub fn copy_with_retry(
 ) -> Vec<Attempt> {
     let mut results: Vec<Option<Attempt>> = targets.iter().map(|_| None).collect();
     let max_attempts = config.max_attempts.max(1);
-    let settle = |target: &Target, attempts, result: Result<Placed, PipelineError>| {
+    let settle = |target: &Target, attempts, result: Result<(Placed, FileHash), PipelineError>| {
         let (status, phase) = match &result {
             Ok(_) => (FileCopyStatus::Succeeded, Phase::Done),
             Err(PipelineError::Cancelled) => (FileCopyStatus::Cancelled, Phase::Cancelled),
@@ -83,7 +85,7 @@ pub fn copy_with_retry(
         };
         target.progress.settle(phase, bytes);
         let last_error = result.as_ref().err().map(ToString::to_string);
-        let placed = result.unwrap_or(Placed::Copied);
+        let (placed, hash) = result.map_or((Placed::Copied, None), |(placed, hash)| (placed, Some(hash)));
         let destination = match &placed {
             Placed::Copied => target.destination.clone(),
             Placed::Renamed(path) | Placed::AlreadyThere(path) => path.clone(),
@@ -95,6 +97,7 @@ pub fn copy_with_retry(
             status,
             attempts,
             last_error,
+            hash,
         })
     };
 
