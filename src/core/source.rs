@@ -1,5 +1,6 @@
 //! The files on a card or in a folder.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -92,7 +93,14 @@ pub fn scan(root: &Path, mut keep_going: impl FnMut(usize, u64) -> bool) -> std:
                 Ok((kind, _)) if kind.is_dir() => {
                     let name = entry.file_name();
                     let system = SYSTEM_DIRS.iter().any(|d| name == *d);
-                    if !(current == root && (system || name == REPORT_DIR || name == OLD_REPORT_DIR)) {
+                    if current != root {
+                        stack.push(path);
+                    } else if name == REPORT_DIR || name == OLD_REPORT_DIR {
+                        if !holds_only_reports(&path) {
+                            let reason = "和报告文件夹同名，但里面有别的内容，请先改名";
+                            found.unreadable.push(format!("{}（{reason}）", name.to_string_lossy()));
+                        }
+                    } else if !system {
                         stack.push(path);
                     }
                 }
@@ -101,7 +109,10 @@ pub fn scan(root: &Path, mut keep_going: impl FnMut(usize, u64) -> bool) -> std:
                     let modified = meta.modified().ok();
                     found.files.push(SourceFile { relative: relative(&path), bytes: meta.len(), modified });
                 }
-                Ok(_) => {}
+                Ok((kind, _)) => {
+                    let reason = if kind.is_symlink() { "是链接，不会跟着它拷贝" } else { "不是普通文件" };
+                    found.unreadable.push(format!("{}（{reason}）", relative(&path).display()));
+                }
             }
         }
     }
@@ -112,6 +123,25 @@ pub fn scan(root: &Path, mut keep_going: impl FnMut(usize, u64) -> bool) -> std:
     found.files.retain(|_| !left_out.next().unwrap_or(&false));
     found.companions = companions.len() - found.files.len();
     Ok(Some(found))
+}
+
+/// Whether a folder with the name of the report folder really is one.
+fn holds_only_reports(folder: &Path) -> bool {
+    let is_report = |entry: std::io::Result<fs::DirEntry>| {
+        entry.is_ok_and(|e| e.file_type().is_ok_and(|t| t.is_file()) && is_own_report(Path::new(&e.file_name())))
+    };
+    fs::read_dir(folder).is_ok_and(|mut entries| entries.all(is_report))
+}
+
+/// Judged by the name only. Versions before 0.7 wrote `md` and `csv`.
+pub fn is_own_report(name: &Path) -> bool {
+    let extension = name.extension().and_then(OsStr::to_str).unwrap_or_default();
+    is_clutter(name) || name.to_string_lossy().starts_with("._") || ["json", "txt", "pdf", "md", "csv", "new", "tmp"].contains(&extension)
+}
+
+/// macOS drops this file into every folder it shows.
+pub fn is_clutter(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == ".DS_Store")
 }
 
 /// On drives without extended attributes macOS keeps them in a `._name` file next to `name`.
@@ -174,5 +204,20 @@ mod tests {
         let names: Vec<_> = found.files.iter().map(|f| f.relative.to_str().unwrap()).collect();
         assert_eq!(names, ["._2.NEF", "._3.NEF", "1.NEF", "2.NEF"]);
         assert_eq!(found.companions, 2);
+    }
+
+    #[test]
+    fn what_is_not_copied_is_said() {
+        let root = std::env::temp_dir().join(format!("guardiancopy_skipped_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(REPORT_DIR)).unwrap();
+        fs::write(root.join(REPORT_DIR).join("a.pdf"), b"").unwrap();
+        fs::write(root.join("1.NEF"), b"photo").unwrap();
+        assert!(scan(&root, |_, _| true).unwrap().unwrap().unreadable.is_empty());
+
+        fs::write(root.join(REPORT_DIR).join("2.NEF"), b"photo").unwrap();
+        std::os::unix::fs::symlink("1.NEF", root.join("link")).unwrap();
+        let found = scan(&root, |_, _| true).unwrap().unwrap();
+        assert_eq!((found.files.len(), found.unreadable.len()), (1, 2), "{:?}", found.unreadable);
     }
 }

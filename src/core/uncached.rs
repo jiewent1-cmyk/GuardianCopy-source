@@ -2,10 +2,16 @@
 //! Both sides need it: pages cached while writing would also serve an uncached read.
 
 use std::fs::File;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub fn open(path: &Path) -> std::io::Result<File> {
-    disable_cache(File::open(path)?)
+    // Opening a pipe would wait forever otherwise. Regular files do not care.
+    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("不是普通文件"));
+    }
+    disable_cache(file)
 }
 
 /// Creates a new file; fails when it already exists.
@@ -26,5 +32,9 @@ fn disable_cache(file: File) -> std::io::Result<File> {
 /// Pushes the file through the drive's own write cache as well, where that is supported.
 pub fn flush_to_disk(file: &File) -> std::io::Result<()> {
     // On macOS sync_all is F_FULLFSYNC.
-    file.sync_all().or_else(|_| Ok(rustix::fs::fsync(file)?))
+    file.sync_all().or_else(|err| match err.raw_os_error() {
+        // The drive tried and failed, so a weaker request must not hide that.
+        Some(libc::EIO | libc::ENXIO | libc::ENODEV | libc::ENOSPC) => Err(err),
+        _ => Ok(rustix::fs::fsync(file)?),
+    })
 }

@@ -1,5 +1,6 @@
 //! Runs one copy task on worker threads. The UI only polls the shared state here.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -16,6 +17,7 @@ use crate::core::mhl;
 use crate::core::pdf::Tone;
 use crate::core::pipeline::{hash_file, PipelineError};
 use crate::core::report::{self, bytes_text, Line, Report};
+use crate::core::safe_path::{check_folder, create_folder, plain_file};
 use crate::core::source::{differences, missing_or_changed, scan, SourceFile, REPORT_DIR};
 use crate::core::stream_engine::DEFAULT_BLOCK_SIZE;
 use crate::core::resilient::{copy_with_retry, Attempt, FileCopyOutcome, FileCopyStatus, RetryConfig, Target};
@@ -24,6 +26,12 @@ use crate::core::volumes::{physical_disk, Mount};
 
 /// How often an unplugged volume is looked for.
 const RECONNECT_POLL: Duration = Duration::from_millis(500);
+/// Targets are looked at more often, so that a short interruption is noticed as well.
+const AWAY_POLL: Duration = Duration::from_millis(100);
+/// How often files that vanish from a connected target are copied again.
+const ROUNDS: u32 = 3;
+/// How much of a target is read again after it was unplugged. More than any drive keeps in its cache.
+const READ_AGAIN: u64 = 2_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -76,6 +84,8 @@ pub struct Session {
     pub history: Option<PathBuf>,
     source_mount: Option<Mount>,
     target_mounts: Vec<Option<Mount>>,
+    /// Targets that were seen unplugged since they were last checked.
+    away: Vec<AtomicBool>,
     file_phases: Vec<AtomicU8>,
     /// Files whose phase changed since the UI last looked.
     changed: Mutex<Vec<usize>>,
@@ -105,6 +115,7 @@ impl Session {
             waiting: Mutex::default(),
             total_bytes: files.iter().map(|f| f.bytes).sum(),
             targets: target_roots.iter().map(|_| Arc::default()).collect(),
+            away: target_roots.iter().map(|_| AtomicBool::default()).collect(),
             file_phases: files.iter().map(|_| AtomicU8::new(0)).collect(),
             source_root,
             target_roots,
@@ -197,9 +208,34 @@ impl Session {
         for place in &self.unreadable {
             self.log(Level::Bad, format!("读不了，没有拷贝：{place}"));
         }
+        let work = std::thread::scope(|scope| {
+            let done = Arc::new(AtomicBool::new(false));
+            // Also after a panic, or the scope would wait for the watcher forever.
+            let _stop = SetWhenDropped(Arc::clone(&done));
+            scope.spawn(move || self.watch_targets(&done));
+            self.copy_everything()
+        });
+        drop(awake);
+        self.conclude(work);
+    }
 
+    /// An idle target can be unplugged and come back while the others are written to.
+    fn watch_targets(&self, done: &AtomicBool) {
+        while !done.load(Ordering::Relaxed) {
+            for (mount, away) in self.target_mounts.iter().zip(&self.away) {
+                if !online(mount) {
+                    away.store(true, Ordering::Relaxed);
+                }
+            }
+            std::thread::sleep(AWAY_POLL);
+        }
+    }
+
+    fn copy_everything(&self) -> Work {
         let mut work = Work {
             results: vec![Vec::new(); self.files.len()],
+            finished: vec![Vec::new(); self.target_roots.len()],
+            rounds: vec![0; self.target_roots.len()],
             offline: vec![false; self.target_roots.len()],
             unflushed: false,
         };
@@ -207,13 +243,14 @@ impl Session {
             (0..self.files.len()).map(|file| (file, (0..self.target_roots.len()).collect())).collect();
         loop {
             todo = self.copy_files(todo, &mut work);
-            if self.cancelled() {
-                break;
-            }
             // An unplugged target may have lost the names of its last files, so a target only
             // counts as finished when it is still there after this.
             work.unflushed = !self.flush_directories(&work);
-            todo.extend(self.check_targets(&mut work));
+            todo.extend(self.check_targets(&mut work, true));
+            // Not earlier: a task that is cancelled after its last file still says how it ended.
+            if self.cancelled() {
+                break;
+            }
             let lost: Vec<String> =
                 (0..work.offline.len()).filter(|t| work.offline[*t]).map(|t| self.target_name(t)).collect();
             if todo.is_empty() && lost.is_empty() {
@@ -227,10 +264,9 @@ impl Session {
             self.wait_while(message, || {
                 !(0..work.offline.len()).any(|t| work.offline[t] && online(&self.target_mounts[t]))
             });
-            todo.extend(self.check_targets(&mut work));
+            todo.extend(self.check_targets(&mut work, false));
         }
-        drop(awake);
-        self.conclude(work);
+        work
     }
 
     /// Copies the listed files to the listed targets. Returns what an unplugged target still misses.
@@ -246,7 +282,7 @@ impl Session {
                     self.wait_for_source();
                     continue;
                 }
-                missed.extend(self.check_targets(work));
+                missed.extend(self.check_targets(work, false));
                 let (ready, unplugged): (Vec<usize>, Vec<usize>) = open.iter().partition(|t| !work.offline[**t]);
                 later.extend(unplugged);
                 // From here on each target is in only one of the two lists.
@@ -258,6 +294,7 @@ impl Session {
                 let targets: Vec<Target> = ready
                     .iter()
                     .map(|t| Target {
+                        root: &self.target_roots[*t],
                         destination: self.destination(*t, index),
                         progress: &self.targets[*t],
                         mount: self.target_mounts[*t].as_ref(),
@@ -268,7 +305,12 @@ impl Session {
                 open.clear();
                 for (target, attempt) in ready.into_iter().zip(attempts) {
                     match attempt {
-                        Attempt::Settled(outcome) => work.results[index].push((target, outcome)),
+                        Attempt::Settled(outcome) => {
+                            if outcome.status == FileCopyStatus::Succeeded {
+                                work.finished[target].push(index);
+                            }
+                            work.results[index].push((target, outcome));
+                        }
                         Attempt::SourceLost => open.push(target),
                         // Marked here, because it may be back before the next check looks.
                         Attempt::TargetLost => {
@@ -306,44 +348,111 @@ impl Session {
     }
 
     /// Notices targets that were unplugged or came back. A drive that lost power may have
-    /// forgotten the names of the last files, so those are returned to be copied again.
-    fn check_targets(&self, work: &mut Work) -> Vec<(usize, Vec<usize>)> {
+    /// forgotten the last files, so those are returned to be copied again. With `every` the other
+    /// targets are looked through as well, in case one was away unnoticed.
+    fn check_targets(&self, work: &mut Work, every: bool) -> Vec<(usize, Vec<usize>)> {
         let mut again = Vec::new();
         for target in 0..self.target_roots.len() {
-            let is_online = online(&self.target_mounts[target]);
-            if is_online != work.offline[target] {
+            if !online(&self.target_mounts[target]) {
+                if !work.offline[target] {
+                    self.mark_offline(target, work);
+                }
                 continue;
             }
-            if !is_online {
-                self.mark_offline(target, work);
-                continue;
-            }
+            let was_away = self.away[target].swap(false, Ordering::Relaxed) | work.offline[target];
             work.offline[target] = false;
+            if !was_away && !every {
+                continue;
+            }
             let name = self.target_name(target);
-            let known = again.len();
-            self.targets[target].rewind(Phase::Pending);
-            self.log(Level::Note, format!("{name} 已重新接上，继续拷贝"));
+            let root = &self.target_roots[target];
+            let mut damaged = HashMap::new();
+            if was_away {
+                self.log(Level::Note, format!("{name} 已重新接上，核对最后拷的文件后继续"));
+                self.targets[target].rewind(Phase::Verifying);
+                damaged = self.damaged_while_away(target, work);
+                self.targets[target].rewind(Phase::Pending);
+            }
+            let mut lost = 0;
             for (index, results) in work.results.iter_mut().enumerate() {
-                // Best effort: these are never taken for finished files.
-                let _ = remove_leftovers(&self.destination(target, index));
                 let bytes = self.files[index].bytes;
-                let before = results.len();
-                results.retain(|(t, outcome)| {
-                    let there = || fs::metadata(&outcome.destination).is_ok_and(|m| m.len() == bytes);
-                    *t != target || outcome.status != FileCopyStatus::Succeeded || there()
-                });
-                if results.len() < before {
-                    self.targets[target].reopen(bytes);
+                if was_away {
+                    // Best effort: these are never taken for finished files.
+                    let wanted = self.destination(target, index);
+                    if check_folder(root, wanted.parent().unwrap_or(root)).is_ok() {
+                        let _ = remove_leftovers(&wanted);
+                    }
+                }
+                let copied = |(t, o): &(usize, FileCopyOutcome)| *t == target && o.status == FileCopyStatus::Succeeded;
+                let Some(at) = results.iter().position(copied) else { continue };
+                let outcome = &mut results[at].1;
+                // Not the size from the scan: the file on the card may have changed since.
+                let size = outcome.hash.as_ref().map(|h| h.bytes);
+                let found = plain_file(root, &outcome.destination).ok();
+                let whole = found.as_ref().is_some_and(|m| Some(m.len()) == size);
+                if whole && !damaged.contains_key(&index) {
+                    continue;
+                }
+                // Without this the damaged copy would keep the name, and look like the photo.
+                let differs = !whole || damaged.get(&index) == Some(&Damage::Differs);
+                let own = !matches!(outcome.placed, Placed::AlreadyThere(_));
+                if was_away && differs && own && found.is_some_and(|m| untouched(&m, &self.files[index])) {
+                    let _ = fs::remove_file(&outcome.destination);
+                }
+                lost += 1;
+                self.targets[target].reopen(bytes);
+                if work.rounds[target] < ROUNDS {
+                    results.remove(at);
                     self.set_file_phase(index, Phase::Pending);
                     again.push((index, vec![target]));
+                } else {
+                    outcome.status = FileCopyStatus::FailedAndSkipped;
+                    outcome.last_error = Some("拷好后又从目标盘上消失".to_string());
+                    self.targets[target].settle(Phase::Failed, bytes);
+                    self.set_file_phase(index, Phase::Failed);
                 }
             }
-            let lost = again.len() - known;
-            if lost > 0 {
-                self.log(Level::Note, format!("{name}：断开时丢了 {lost} 个文件，会重新拷贝"));
+            if lost > 0 && work.rounds[target] < ROUNDS {
+                self.log(Level::Note, format!("{name}：有 {lost} 个文件丢了或不完整，会重新拷贝"));
+            } else if lost > 0 {
+                self.log(Level::Bad, format!("{name}：有 {lost} 个文件拷好后总是消失，不再重试"));
+            }
+            // A drive that was unplugged may start over; one that forgets files by itself may not.
+            if was_away {
+                work.rounds[target] = 0;
+            } else if lost > 0 {
+                work.rounds[target] += 1;
             }
         }
         again
+    }
+
+    /// Reads the newest copies on a target once more. They were checked before, but a drive can
+    /// answer from its own cache and lose that together with its power.
+    fn damaged_while_away(&self, target: usize, work: &Work) -> HashMap<usize, Damage> {
+        let mut damaged = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut read = 0;
+        for &index in work.finished[target].iter().rev() {
+            if read >= READ_AGAIN {
+                break;
+            }
+            if !seen.insert(index) {
+                continue;
+            }
+            let Some((_, outcome)) = work.results[index].iter().find(|(t, _)| *t == target) else { continue };
+            let hash = plain_file(&self.target_roots[target], &outcome.destination)
+                .map_err(PipelineError::Io)
+                .and_then(|_| hash_file(&outcome.destination, DEFAULT_BLOCK_SIZE, &self.cancel, |_| ()));
+            match hash {
+                Ok(hash) if Some(&hash) == outcome.hash.as_ref() => {}
+                Ok(_) => drop(damaged.insert(index, Damage::Differs)),
+                // Also when the task was cancelled: nobody knows whether this one is good.
+                Err(_) => drop(damaged.insert(index, Damage::Unknown)),
+            }
+            read += self.files[index].bytes;
+        }
+        damaged
     }
 
     fn wait_for_source(&self) {
@@ -458,7 +567,7 @@ impl Session {
             let file = &self.files[index];
             files.push(manifest::Entry {
                 path: path.to_path_buf(),
-                bytes: file.bytes,
+                bytes: hash.bytes,
                 modified: file.modified.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
                 blake3: hash.blake3.clone(),
                 xxh128: hash.xxh128.clone(),
@@ -469,6 +578,9 @@ impl Session {
         files.dedup_by(|a, b| a.path == b.path);
         if files.is_empty() {
             return Vec::new();
+        }
+        if let Err(err) = create_folder(root, &root.join(REPORT_DIR)) {
+            return vec![format!("{name}：清单没有存上，以后不能复查：{err}")];
         }
         let mut problems = Vec::new();
         if self.arrangement.mhl {
@@ -498,7 +610,9 @@ impl Session {
         let mut first = Err("没有可用的目标".to_string());
         for target in targets {
             let name = self.target_name(*target);
-            match report::write(&self.target_roots[*target].join(REPORT_DIR), stem, content) {
+            let root = &self.target_roots[*target];
+            let folder = root.join(REPORT_DIR);
+            match create_folder(root, &folder).and_then(|()| report::write(&folder, stem, content)) {
                 Ok((path, problem)) => {
                     if let Some(err) = problem {
                         self.log(Level::Bad, format!("{name}：PDF 报告没有存上，只有文本版：{err}"));
@@ -539,9 +653,9 @@ impl Session {
             self.line(index, &self.arrangement.destinations[index], hash.map(|h| h.blake3.clone()), remark)
         });
         let lines = lines.collect();
-        let targets: Vec<String> = self.target_roots.iter().map(|t| t.display().to_string()).collect();
+        let targets: Vec<String> = self.target_roots.iter().map(|t| public_name(t)).collect();
         let mut facts = vec![
-            ("数据源".to_string(), self.source_root.display().to_string()),
+            ("数据源".to_string(), public_name(&self.source_root)),
             ("目标".to_string(), targets.join("、")),
         ];
         if self.arrangement.folder != Path::new("") {
@@ -587,7 +701,10 @@ impl Session {
             progress.rewind(Phase::Verifying);
             let path = self.source_root.join(&file.relative);
             let count = |bytes| progress.add_verified(bytes);
-            let problem = match hash_file(&path, DEFAULT_BLOCK_SIZE, &self.cancel, count) {
+            let hash = plain_file(&self.source_root, &path)
+                .map_err(PipelineError::Io)
+                .and_then(|_| hash_file(&path, DEFAULT_BLOCK_SIZE, &self.cancel, count));
+            let problem = match hash {
                 Ok(hash) if hash.blake3 == expected.hashes[index] => None,
                 Ok(_) => Some("内容和拷贝时不一样".to_string()),
                 Err(PipelineError::Cancelled) => {
@@ -629,7 +746,7 @@ impl Session {
             let hash = Some(expected.hashes[index].clone());
             self.line(index, &self.files[index].relative, hash, problem)
         });
-        let mut facts = vec![("备份".to_string(), self.source_root.display().to_string())];
+        let mut facts = vec![("备份".to_string(), public_name(&self.source_root))];
         facts.extend(self.common_facts(ended, elapsed));
         let content = Report {
             title: "GuardianCopy 复查报告".to_string(),
@@ -666,7 +783,8 @@ impl Session {
         let source = physical_disk(&self.source_root);
         let disks: std::collections::BTreeSet<String> =
             self.target_roots.iter().filter_map(|root| physical_disk(root)).filter(|d| Some(d) != source.as_ref()).collect();
-        disks.len()
+        // When the source's disk is unknown, one of them may be that disk.
+        disks.len().saturating_sub(usize::from(source.is_none()))
     }
 
     fn remember(&self, ended: u64, verdict: &Verdict, report: Option<&PathBuf>) {
@@ -748,9 +866,35 @@ impl Session {
     }
 }
 
+struct SetWhenDropped(Arc<AtomicBool>);
+
+impl Drop for SetWhenDropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Damage {
+    /// Read to the end, and it is not what was copied.
+    Differs,
+    Unknown,
+}
+
+/// Whether a copy still has the date it was given, so nobody edited it. Some drives only keep
+/// dates to two seconds.
+fn untouched(copy: &fs::Metadata, original: &SourceFile) -> bool {
+    let apart = |a: SystemTime, b: SystemTime| a.duration_since(b).unwrap_or_else(|err| err.duration());
+    copy.modified().ok().zip(original.modified).is_some_and(|(a, b)| apart(a, b) <= Duration::from_secs(2))
+}
+
 /// Results so far, by file: `(target, outcome)`.
 struct Work {
     results: Vec<Vec<(usize, FileCopyOutcome)>>,
+    /// By target: its verified files, in the order in which they were finished.
+    finished: Vec<Vec<usize>>,
+    /// By target: how often in a row files were gone although it stayed connected.
+    rounds: Vec<u32>,
     offline: Vec<bool>,
     /// Set when the names of some files may not have reached the disk.
     unflushed: bool,
@@ -762,6 +906,12 @@ fn online(mount: &Option<Mount>) -> bool {
 
 fn name_of(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// For reports, which are handed on together with the drive: the volume and what is inside it, but
+/// not where somebody keeps files on this Mac.
+fn public_name(path: &Path) -> String {
+    path.strip_prefix("/Volumes").map_or_else(|_| name_of(path), |inside| inside.display().to_string())
 }
 
 /// Copying a folder onto itself would truncate the originals, and a target inside the source
@@ -928,7 +1078,13 @@ mod tests {
         fs::write(source.join("1.NEF"), b"data").unwrap();
         let mut session = Session::new(source.clone(), vec![a.clone(), b.clone()], scan_all(&source), Vec::new());
         session.target_mounts[0] = Some(Mount::unplugged());
-        let mut work = Work { results: vec![Vec::new()], offline: vec![false; 2], unflushed: false };
+        let mut work = Work {
+            results: vec![Vec::new()],
+            finished: vec![Vec::new(); 2],
+            rounds: vec![0; 2],
+            offline: vec![false; 2],
+            unflushed: false,
+        };
 
         let owed = session.copy_files(vec![(0, vec![0, 1])], &mut work);
         assert_eq!(owed, [(0, vec![0])]);
@@ -943,8 +1099,82 @@ mod tests {
         // A file the drive forgot while it was unplugged is copied again.
         fs::remove_file(a.join("1.NEF")).unwrap();
         session.mark_offline(0, &mut work);
-        assert_eq!(session.check_targets(&mut work), [(0, vec![0])]);
+        assert_eq!(session.check_targets(&mut work, false), [(0, vec![0])]);
         assert_eq!((session.targets[0].succeeded(), session.file_phase(0)), (0, Phase::Pending));
+
+        // So is one that is still there but lost its content, even if the drive was away unnoticed.
+        assert!(session.copy_files(vec![(0, vec![0])], &mut work).is_empty());
+        fs::write(a.join("1.NEF"), [0; 4]).unwrap();
+        assert!(session.check_targets(&mut work, true).is_empty());
+        session.away[0].store(true, Ordering::Relaxed);
+        assert_eq!(session.check_targets(&mut work, false), [(0, vec![0])]);
+
+        // Without any sign of that, a missing file is still noticed at the end.
+        assert!(session.copy_files(vec![(0, vec![0])], &mut work).is_empty());
+        // Cancelling does not make the copies count as checked.
+        session.away[0].store(true, Ordering::Relaxed);
+        session.cancel();
+        assert_eq!(session.check_targets(&mut work, true), [(0, vec![0])]);
+        assert!(a.join("1_2.NEF").exists());
+        session.cancel.store(false, Ordering::Relaxed);
+        assert!(session.copy_files(vec![(0, vec![0])], &mut work).is_empty());
+        fs::remove_file(a.join("1_2.NEF")).unwrap();
+        assert!(session.check_targets(&mut work, false).is_empty());
+        assert_eq!(session.check_targets(&mut work, true), [(0, vec![0])]);
+
+        // A drive that keeps losing it is given up on instead of being written to forever.
+        work.rounds[0] = ROUNDS;
+        assert!(session.copy_files(vec![(0, vec![0])], &mut work).is_empty());
+        fs::remove_file(a.join("1_2.NEF")).unwrap();
+        assert!(session.check_targets(&mut work, true).is_empty());
+        assert_eq!((session.targets[0].failed(), session.file_phase(0)), (1, Phase::Failed));
+    }
+
+    #[test]
+    fn a_target_that_links_back_to_the_card_is_no_backup() {
+        let (card, target) = (temp_dir("linked_src"), temp_dir("linked_dst"));
+        fs::create_dir_all(card.join("DCIM")).unwrap();
+        fs::write(card.join("DCIM/1.NEF"), b"photo").unwrap();
+        std::os::unix::fs::symlink(card.join("DCIM"), target.join("DCIM")).unwrap();
+        std::os::unix::fs::symlink(&card, target.join(REPORT_DIR)).unwrap();
+        let session = Session::new(card.clone(), vec![target], scan_all(&card), Vec::new());
+        session.run();
+        let finish = session.finish().unwrap();
+        assert_eq!((finish.verdict.safety, session.targets[0].failed()), (Safety::Unsafe, 1));
+        assert!(finish.report.is_err());
+        assert_eq!(scan_all(&card).len(), 1, "nothing is written to the card");
+    }
+
+    #[test]
+    fn a_recheck_does_not_follow_links_or_skip_files_silently() {
+        let target = temp_dir("recheck_links");
+        fs::create_dir_all(target.join("DCIM")).unwrap();
+        fs::write(target.join("good"), b"photo").unwrap();
+        std::os::unix::fs::symlink(target.join("good"), target.join("DCIM/link")).unwrap();
+        fs::write(target.join("DCIM/new"), b"x").unwrap();
+        let entry = |path: &str| manifest::Entry {
+            path: path.into(),
+            bytes: 5,
+            modified: None,
+            blake3: blake3::hash(b"photo").to_hex().to_string(),
+            xxh128: String::new(),
+        };
+        let check = |paths: &[&str]| {
+            let files = paths.iter().map(|p| entry(p)).collect();
+            let list = Manifest { created: 1, source: "c".into(), files };
+            manifest::save(&target.join(REPORT_DIR).join("a.json"), &list).unwrap();
+            let session = Session::recheck(target.clone(), manifest::expected(&target, || true).unwrap().unwrap());
+            session.run();
+            session.finish().unwrap().verdict.safety
+        };
+        assert_eq!(check(&["good"]), Safety::FolderOnly);
+        assert_eq!(check(&["good", "DCIM/link"]), Safety::Unsafe);
+    }
+
+    #[test]
+    fn reports_do_not_name_folders_of_this_mac() {
+        assert_eq!(public_name(Path::new("/Users/me/Pictures/婚礼")), "婚礼");
+        assert_eq!(public_name(Path::new("/Volumes/T7/2026")), "T7/2026");
     }
 
     fn hdiutil(args: &[&str]) {
@@ -1016,9 +1246,11 @@ mod tests {
             until("waiting for the target again", &|| session.waiting().is_some() || session.finish().is_some());
             attach("DISK");
         });
+        // Both images and the folder are on one disk, and nothing else is wrong.
+        assert_eq!(physical_disk(&disk), physical_disk(&work));
         let finish = session.finish().unwrap();
         assert!(!finish.interrupted);
-        assert_eq!(finish.verdict.safety, Safety::Safe, "{:?}", finish.verdict);
+        assert_eq!(finish.verdict.detail, "没有备份能确认在另一块盘上");
         for (root, progress) in [&disk, &local].into_iter().zip(&session.targets) {
             assert_eq!((progress.succeeded(), progress.failed()), (60, 0));
             assert_eq!(progress.verified_overall(), session.total_bytes);
@@ -1032,5 +1264,62 @@ mod tests {
         detach("DISK");
         fs::remove_dir_all(work).unwrap();
         fs::remove_dir_all(local).unwrap();
+    }
+
+    /// The target goes away and comes back while the task only waits for the card.
+    #[test]
+    #[ignore]
+    fn a_target_that_was_away_while_the_card_was_missing_is_checked() {
+        let work = temp_dir("both_away");
+        let volume = |name: &str| PathBuf::from("/Volumes").join(format!("GB{name}{}", std::process::id()));
+        let image = |name: &str| work.join(format!("{name}.dmg")).display().to_string();
+        let attach = |name: &str| hdiutil(&["attach", "-nobrowse", &image(name)]);
+        let detach = |name: &str| hdiutil(&["detach", "-force", volume(name).to_str().unwrap()]);
+        for name in ["CARD", "DISK"] {
+            let label = volume(name).file_name().unwrap().to_string_lossy().into_owned();
+            hdiutil(&["create", "-size", "300m", "-fs", "HFS+", "-volname", &label, &image(name)]);
+            attach(name);
+        }
+        let (card, disk) = (volume("CARD"), volume("DISK"));
+        for i in 0..50_u8 {
+            fs::write(card.join(format!("{i:02}.NEF")), vec![i; 4_000_000]).unwrap();
+        }
+        let session = Session::new(card.clone(), vec![disk.clone()], scan_all(&card), Vec::new());
+        let until = |done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                if started.elapsed() > Duration::from_secs(20) {
+                    session.cancel();
+                    panic!("timed out: {:?}", session.take_events());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| session.run());
+            until(&|| session.targets[0].succeeded() >= 8);
+            detach("CARD");
+            until(&|| session.waiting().is_some());
+            detach("DISK");
+            attach("DISK");
+            // One lost its name and one its content, which is what a pulled cable can do.
+            fs::remove_file(disk.join("03.NEF")).unwrap();
+            let date = fs::metadata(disk.join("04.NEF")).unwrap().modified().unwrap();
+            fs::write(disk.join("04.NEF"), vec![0; 4_000_000]).unwrap();
+            fs::File::options().write(true).open(disk.join("04.NEF")).unwrap().set_modified(date).unwrap();
+            // This one was edited, which must not be lost.
+            fs::write(disk.join("05.NEF"), vec![0; 4_000_000]).unwrap();
+            let later = SystemTime::now() + Duration::from_secs(60);
+            fs::File::options().write(true).open(disk.join("05.NEF")).unwrap().set_modified(later).unwrap();
+            attach("CARD");
+        });
+        assert!(!session.finish().unwrap().interrupted);
+        assert_eq!(session.targets[0].succeeded(), 50);
+        for (name, content) in [("03.NEF", 3_u8), ("04.NEF", 4), ("05.NEF", 0), ("05_2.NEF", 5)] {
+            assert!(fs::read(disk.join(name)).unwrap() == vec![content; 4_000_000], "{name}");
+        }
+        detach("CARD");
+        detach("DISK");
+        fs::remove_dir_all(work).unwrap();
     }
 }

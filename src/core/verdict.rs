@@ -10,7 +10,7 @@ pub enum Safety {
     OneDisk,
     /// Something is missing or could not be checked.
     Unsafe,
-    /// Only a folder was copied, so nothing is known about the rest of the volume.
+    /// Only a part was copied or checked, so nothing is known about the rest.
     FolderOnly,
 }
 
@@ -29,7 +29,7 @@ pub struct Facts {
     pub unflushed: bool,
     /// Differences between the card now and the list that was copied. `None` if it could not be read again.
     pub changed: Option<usize>,
-    /// Different physical disks that hold a copy, the source's own disk not counted.
+    /// Different physical disks that surely hold a copy, the source's own disk not counted.
     pub disks: usize,
 }
 
@@ -65,7 +65,7 @@ pub fn judge(facts: &Facts) -> Verdict {
         _ => {}
     }
     if facts.disks == 0 && problems.is_empty() {
-        problems.push("备份和数据源在同一块盘上".to_string());
+        problems.push("没有备份能确认在另一块盘上".to_string());
     }
 
     let (safety, title, detail) = if !problems.is_empty() {
@@ -75,7 +75,7 @@ pub fn judge(facts: &Facts) -> Verdict {
         let detail = "只拷了这个文件夹，同一张卡上的其他内容没有检查，格式化前请另外确认";
         (Safety::FolderOnly, format!("{name} 已备份"), detail.to_string())
     } else if facts.disks == 1 {
-        let detail = "全部内容已校验，但备份只在一块盘上。建议再加一块盘拷一次，然后再格式化";
+        let detail = "全部内容已校验，但能确认的备份只在一块盘上。建议再加一块盘拷一次，然后再格式化";
         (Safety::OneDisk, format!("{name} 只有一份备份"), detail.to_string())
     } else {
         let detail = format!("全部内容已校验，备份在 {} 块不同的盘上", facts.disks);
@@ -106,7 +106,7 @@ pub fn judge_recheck(facts: &Recheck) -> Verdict {
     }
     let complete = remarks.is_empty();
     if facts.unlisted > 0 {
-        remarks.push(format!("另有 {} 个文件不在清单里，没有检查", facts.unlisted));
+        remarks.push(format!("另有 {} 处内容不在清单里或读不了，没有检查", facts.unlisted));
     }
     let checked = facts.files - facts.unfinished;
     let (safety, title) = if facts.damaged > 0 {
@@ -116,7 +116,10 @@ pub fn judge_recheck(facts: &Recheck) -> Verdict {
         (Safety::Unsafe, format!("{name} 没有查完"))
     } else {
         remarks.insert(0, format!("{checked} 个文件和拷贝时一样"));
-        (Safety::Safe, format!("{name} 完好"))
+        match facts.unlisted {
+            0 => (Safety::Safe, format!("{name} 完好")),
+            _ => (Safety::FolderOnly, format!("{name} 只查了清单里的文件")),
+        }
     };
     Verdict { safety, title, detail: remarks.join("；") }
 }
@@ -138,9 +141,11 @@ mod tests {
 
     #[test]
     fn a_recheck_is_only_good_when_every_file_was_seen() {
-        let good = Recheck { name: "盘".into(), files: 3, unlisted: 1, ..Default::default() };
+        let good = Recheck { name: "盘".into(), files: 3, ..Default::default() };
         assert_eq!(judge_recheck(&good).safety, Safety::Safe);
-        assert!(judge_recheck(&good).detail.contains("没有检查"));
+        let partly = judge_recheck(&Recheck { unlisted: 1, ..good.clone() });
+        assert_eq!(partly.safety, Safety::FolderOnly);
+        assert!(partly.detail.contains("没有检查") && !partly.title.contains("完好"));
         for facts in [
             Recheck { damaged: 1, ..good.clone() },
             Recheck { unfinished: 1, ..good.clone() },

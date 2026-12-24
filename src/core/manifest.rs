@@ -9,8 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::safe_path::{read_list, ALL_LISTS};
 use crate::core::settings::write_whole;
-use crate::core::source::{scan, SourceFile, REPORT_DIR};
+use crate::core::source::{is_clutter, is_own_report, scan, SourceFile, REPORT_DIR};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -41,53 +42,72 @@ pub struct Expected {
     pub files: Vec<SourceFile>,
     /// BLAKE3 of each of them.
     pub hashes: Vec<String>,
-    /// Files in the folder that no list mentions.
+    /// Files in the folder that no list mentions, and places that could not be looked into.
     pub unlisted: usize,
     /// Lists that could not be read, with the reason.
     pub broken: Vec<String>,
 }
 
-/// Collects the lists for `folder`, which may be the target itself or a folder inside.
+/// Collects the lists for `folder`, which may be the target itself or a folder inside. Every folder
+/// above it can have lists: the nearest ones alone may know only a part of the files.
 /// `keep_going` may stop it, which gives `None`.
 pub fn expected(folder: &Path, mut keep_going: impl FnMut() -> bool) -> std::io::Result<Option<Expected>> {
     let folder = folder.canonicalize()?;
-    let Some(root) = folder.ancestors().find(|f| f.join(REPORT_DIR).is_dir()) else {
-        let message = "这里没有拷卡清单。只能复查 0.7 及以后版本拷贝的文件夹";
-        return Err(std::io::Error::new(ErrorKind::NotFound, message));
-    };
-    let inside = folder.strip_prefix(root).unwrap_or(Path::new(""));
     let mut result = Expected::default();
-    let mut lists: Vec<Manifest> = Vec::new();
-    for item in fs::read_dir(root.join(REPORT_DIR))? {
-        let path = item?.path();
-        let hidden = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
-        if hidden || path.extension().is_none_or(|e| e != "json") {
+    // With the place of `folder` inside the target that the list belongs to.
+    let mut lists: Vec<(Manifest, &Path)> = Vec::new();
+    let mut any = false;
+    let mut left = ALL_LISTS;
+    for root in folder.ancestors() {
+        let reports = root.join(REPORT_DIR);
+        if !fs::symlink_metadata(&reports).is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        match fs::read(&path).and_then(|content| Ok(serde_json::from_slice(&content)?)) {
-            Ok(list) => lists.push(list),
-            Err(err) => result.broken.push(format!("{}（{err}）", path.display())),
+        any = true;
+        let inside = folder.strip_prefix(root).unwrap_or(Path::new(""));
+        for item in fs::read_dir(reports)? {
+            let path = item?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name.starts_with('.') || path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            match read_list(&path, &mut left).and_then(|content| Ok(serde_json::from_slice(&content)?)) {
+                Ok(list) => lists.push((list, inside)),
+                Err(err) => result.broken.push(format!("{name}（{err}）")),
+            }
         }
     }
+    if !any {
+        let message = "这里没有拷卡清单。只能复查 0.7 及以后版本拷贝的文件夹";
+        return Err(std::io::Error::new(ErrorKind::NotFound, message));
+    }
     // The newest list wins when a file is in several.
-    lists.sort_by_key(|list| list.created);
-    let entries: BTreeMap<PathBuf, Entry> =
-        lists.into_iter().flat_map(|list| list.files).map(|entry| (entry.path.clone(), entry)).collect();
-    for (path, entry) in entries {
-        let Ok(relative) = path.strip_prefix(inside) else { continue };
+    lists.sort_by_key(|(list, _)| list.created);
+    let mut entries: BTreeMap<PathBuf, Entry> = BTreeMap::new();
+    for (list, inside) in lists {
+        for entry in list.files {
+            if let Ok(relative) = entry.path.strip_prefix(inside) {
+                entries.insert(relative.to_path_buf(), entry);
+            }
+        }
+    }
+    for (relative, entry) in entries {
         // Lists come from the drive, so they are not trusted to stay inside the folder.
         if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-            result.broken.push(format!("清单里的路径无效：{}", path.display()));
+            result.broken.push(format!("清单里的路径无效：{}", entry.path.display()));
             continue;
         }
-        let modified = entry.modified.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s));
-        result.files.push(SourceFile { relative: relative.to_path_buf(), bytes: entry.bytes, modified });
+        let modified = entry.modified.and_then(|s| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(s)));
+        result.files.push(SourceFile { relative, bytes: entry.bytes, modified });
         result.hashes.push(entry.blake3);
     }
     let Some(found) = scan(&folder, |_, _| keep_going())? else { return Ok(None) };
     let listed = |f: &SourceFile| result.files.binary_search_by(|e| e.relative.cmp(&f.relative)).is_ok();
-    let own = |f: &SourceFile| f.relative.components().any(|c| c.as_os_str() == "ascmhl");
-    result.unlisted = found.files.iter().filter(|f| !own(f) && !listed(f)).count();
+    let own = |f: &SourceFile| {
+        let within = |name: &str| f.relative.components().any(|c| c.as_os_str() == name);
+        is_clutter(&f.relative) || within("ascmhl") || (within(REPORT_DIR) && is_own_report(&f.relative))
+    };
+    result.unlisted = found.files.iter().filter(|f| !own(f) && !listed(f)).count() + found.unreadable.len();
     Ok(Some(result))
 }
 
@@ -124,5 +144,27 @@ mod tests {
         let names: Vec<_> = part.files.iter().map(|f| f.relative.to_str().unwrap()).collect();
         assert_eq!(names, ["2", "b/1"]);
         assert!(expected(&root, || false).unwrap().is_none());
+
+        // A folder with a list of its own does not hide what the list above knows.
+        save(&root.join("a").join(REPORT_DIR).join("x.json"), &list(3, vec![entry("new", "n")])).unwrap();
+        let part = expected(&root.join("a"), || true).unwrap().unwrap();
+        assert_eq!(part.hashes, ["new", "a", "n"]);
+        assert_eq!(part.unlisted, 0);
+    }
+
+    #[test]
+    fn hostile_lists_are_reported_and_do_not_stop_the_app() {
+        let root = std::env::temp_dir().join(format!("guardiancopy_hostile_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let reports = root.join(REPORT_DIR);
+        fs::create_dir_all(&reports).unwrap();
+        let huge = br#"{"created":1,"source":"c","files":[{"path":"a","bytes":1,"modified":18446744073709551615,"blake3":"","xxh128":""}]}"#;
+        fs::write(reports.join("huge.json"), huge).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", reports.join("endless.json")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(reports.join("pipe.json")).status().unwrap().success());
+        let found = expected(&root, || true).unwrap().unwrap();
+        assert_eq!((found.files.len(), found.files[0].modified, found.broken.len()), (1, None, 2));
+        // The links and pipes make the folder one that is not looked into.
+        assert_eq!(found.unlisted, 1);
     }
 }

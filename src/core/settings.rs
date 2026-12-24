@@ -1,12 +1,13 @@
 //! What the user chose last, and saved presets.
 
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::layout::Rules;
+use crate::core::safe_path::create_temporary;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -39,15 +40,10 @@ pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
 
 /// The file has either its old or its new content, never half of it.
 pub fn write_whole(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".new");
-    let part = path.with_file_name(name);
-    let written = fs::File::create(&part)
-        .and_then(|mut file| file.write_all(content).and_then(|()| file.sync_all()))
-        .and_then(|()| fs::rename(&part, path));
+    let folder = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(folder)?;
+    let (part, mut file) = create_temporary(folder)?;
+    let written = file.write_all(content).and_then(|()| file.sync_all()).and_then(|()| fs::rename(&part, path));
     if written.is_err() {
         let _ = fs::remove_file(&part);
     }
@@ -71,5 +67,21 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::write(&path, b"{").unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn a_planted_link_is_replaced_and_not_followed() {
+        let dir = std::env::temp_dir().join(format!("guardiancopy_planted_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, b"precious").unwrap();
+        for name in ["r.txt", "r.txt.new"] {
+            std::os::unix::fs::symlink(&victim, dir.join(name)).unwrap();
+        }
+        write_whole(&dir.join("r.txt"), b"report").unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
+        assert_eq!(fs::read(dir.join("r.txt")).unwrap(), b"report");
+        assert!(!dir.join("r.txt").is_symlink());
     }
 }

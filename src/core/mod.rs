@@ -11,6 +11,7 @@ pub mod placement;
 pub mod progress;
 pub mod report;
 pub mod resilient;
+pub mod safe_path;
 pub mod settings;
 pub mod source;
 pub mod stream_engine;

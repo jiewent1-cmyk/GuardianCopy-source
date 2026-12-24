@@ -28,6 +28,8 @@ fi
 
 echo "==> Building release app bundle (.app)"
 cd "$PROJECT_ROOT"
+# Exactly the dependencies in Cargo.lock.
+cargo build --release --locked
 cargo bundle --release
 
 APP_PATH="$BUNDLE_DIR/$APP_NAME"
@@ -35,6 +37,10 @@ if [[ ! -d "$APP_PATH" ]]; then
   echo "Error: app bundle not found at $APP_PATH"
   exit 1
 fi
+
+# Without a developer certificate this only seals the bundle, so later changes to it are noticed.
+codesign --force --sign - "$APP_PATH"
+codesign --verify --strict "$APP_PATH"
 
 mkdir -p "$DIST_DIR"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
@@ -67,3 +73,4 @@ fi
 echo "==> Done"
 echo "App: $APP_PATH"
 echo "DMG: $DMG_PATH"
+shasum -a 256 "$DMG_PATH"

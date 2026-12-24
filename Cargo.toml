@@ -1,6 +1,6 @@
 [package]
 name = "memory-copy-tool"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 description = "GuardianCopy industrial secure memory card copy tool"
 license = "Proprietary"
@@ -17,7 +17,7 @@ serde_json = "1"
 sha2 = "0.10"
 roxmltree = "0.20"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "system"] }
 
 [features]
 # Command-line switches that drive the UI for screenshots. Not in release bundles.

@@ -1,7 +1,7 @@
 //! Writes ASC MHL v2.0 generations (`ascmhl/NNNN_*.mhl` plus `ascmhl_chain.xml`) from hashes the
 //! caller already computed; media files are never read, only the existing `ascmhl` folder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use roxmltree::Node;
 use sha2::{Digest, Sha512};
+
+use crate::core::safe_path::{create_temporary, read_list, ALL_LISTS};
 
 const FOLDER: &str = "ascmhl";
 const CHAIN_FILE: &str = "ascmhl_chain.xml";
@@ -24,6 +26,8 @@ const IGNORE_PATTERNS: [&str; 6] = [
     ".guardiancopy-reports",
     "._*",
 ];
+/// All ignore patterns together. They come from the card, and each is compared with every file.
+const LONGEST_PATTERNS: usize = 8192;
 const C4_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 pub struct Entry {
@@ -47,8 +51,14 @@ pub fn write_generation(
     let root_name = root_name(root)?;
     let mut records = entries.iter().map(record).collect::<io::Result<Vec<_>>>()?;
     let folder = root.join(FOLDER);
+    if fs::symlink_metadata(&folder).is_ok_and(|m| !m.is_dir()) {
+        return Err(invalid_data(format!("{FOLDER} 是链接或文件，不是文件夹")));
+    }
     let history = load_history(&folder)?;
     let patterns = ignore_patterns(&history.ignore);
+    if patterns.iter().map(|p| p.len() + 1).sum::<usize>() > LONGEST_PATTERNS {
+        return Err(invalid_data("已有 MHL 里的忽略规则太多或太长".to_owned()));
+    }
     records.retain(|r| !is_ignored(&r.path, &patterns));
     sort_and_check_unique(&mut records)?;
 
@@ -173,7 +183,7 @@ impl History {
     fn add_generation(&mut self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let broken = || invalid_data(format!("MHL 文件 XML 损坏：{name}"));
         let text = std::str::from_utf8(bytes).map_err(|_| broken())?;
-        let doc = roxmltree::Document::parse(text).map_err(|_| broken())?;
+        let doc = Some(text).filter(|t| !is_nested_deeply(t)).and_then(|t| roxmltree::Document::parse(t).ok()).ok_or_else(broken)?;
         let root = doc.root_element();
         if !has_name(root, MHL_NS, "hashlist") {
             return Err(broken());
@@ -198,28 +208,34 @@ impl History {
 
 fn load_history(folder: &Path) -> io::Result<History> {
     let mut history = History::default();
+    let mut left = ALL_LISTS;
     if !folder.is_dir() {
         return Ok(history);
     }
-    let chain = match fs::read(folder.join(CHAIN_FILE)) {
+    let chain = match read_list(&folder.join(CHAIN_FILE), &mut left) {
         Ok(bytes) => parse_chain(&bytes)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
+    let mut seen = HashSet::new();
     for entry in &chain {
-        let bytes = read_generation(folder, &entry.path)?;
+        if !seen.insert(&entry.path) {
+            return Err(invalid_data(format!("{CHAIN_FILE} 里重复列出了 {}", entry.path)));
+        }
+        let bytes = read_generation(folder, &entry.path, &mut left)?;
         if c4_id(&bytes) != entry.c4 {
             return Err(invalid_data(format!("MHL 文件与链中的 c4 不符（可能被修改）：{}", entry.path)));
         }
         history.add_generation(&entry.path, &bytes)?;
     }
+    drop(seen);
     history.chain = chain;
-    adopt_unchained(folder, &mut history)?;
+    adopt_unchained(folder, &mut history, &mut left)?;
     Ok(history)
 }
 
-fn read_generation(folder: &Path, name: &str) -> io::Result<Vec<u8>> {
-    fs::read(folder.join(name)).map_err(|e| match e.kind() {
+fn read_generation(folder: &Path, name: &str, left: &mut u64) -> io::Result<Vec<u8>> {
+    read_list(&folder.join(name), left).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => invalid_data(format!("链中记录的 MHL 文件不存在：{name}")),
         _ => e,
     })
@@ -230,7 +246,7 @@ fn read_generation(folder: &Path, name: &str) -> io::Result<Vec<u8>> {
 /// their c4 is appended to the chain before the new generation, and they count as history, as the
 /// official tool also reads every .mhl in the folder. Unlisted files numbered lower cannot come
 /// from that crash, so they are refused.
-fn adopt_unchained(folder: &Path, history: &mut History) -> io::Result<()> {
+fn adopt_unchained(folder: &Path, history: &mut History, left: &mut u64) -> io::Result<()> {
     let chained_max = highest_number(&history.chain);
     let mut unchained = Vec::new();
     for item in fs::read_dir(folder)? {
@@ -247,7 +263,7 @@ fn adopt_unchained(folder: &Path, history: &mut History) -> io::Result<()> {
     }
     unchained.sort();
     for (number, name) in unchained {
-        let bytes = read_generation(folder, &name)?;
+        let bytes = read_generation(folder, &name, left)?;
         history.add_generation(&name, &bytes)?;
         history.chain.push(ChainEntry { c4: c4_id(&bytes), path: name, sequence: Some(number) });
     }
@@ -276,7 +292,7 @@ fn highest_number(chain: &[ChainEntry]) -> u64 {
 fn parse_chain(bytes: &[u8]) -> io::Result<Vec<ChainEntry>> {
     let broken = || invalid_data(format!("{CHAIN_FILE} 损坏"));
     let text = std::str::from_utf8(bytes).map_err(|_| broken())?;
-    let doc = roxmltree::Document::parse(text).map_err(|_| broken())?;
+    let doc = Some(text).filter(|t| !is_nested_deeply(t)).and_then(|t| roxmltree::Document::parse(t).ok()).ok_or_else(broken)?;
     let root = doc.root_element();
     if !has_name(root, CHAIN_NS, "ascmhldirectory") {
         return Err(broken());
@@ -290,6 +306,44 @@ fn parse_chain(bytes: &[u8]) -> io::Result<Vec<ChainEntry>> {
         Ok(ChainEntry { path: path.to_owned(), c4: c4.to_owned(), sequence })
     };
     root.children().filter(Node::is_element).map(parse_entry).collect()
+}
+
+/// The XML parser calls itself for every level, so a file with very many would crash the app.
+/// Up to the first error in the file this sees the same tags as the parser.
+fn is_nested_deeply(xml: &str) -> bool {
+    const DEEPEST: usize = 100;
+    let mut depth = 0_usize;
+    let mut rest = xml;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start..];
+        let special = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")];
+        if let Some((open, close)) = special.into_iter().find(|(open, _)| rest.starts_with(open)) {
+            let Some(end) = rest[open.len()..].find(close) else { return false };
+            rest = &rest[open.len() + end + close.len()..];
+            continue;
+        }
+        // A ">" inside of quotes does not end the tag.
+        let mut quote = None;
+        let end = rest.bytes().position(|b| {
+            match quote {
+                Some(q) if q == b => quote = None,
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                _ => {}
+            }
+            quote.is_none() && b == b'>'
+        });
+        let Some(end) = end else { return false };
+        if rest.starts_with("</") {
+            depth = depth.saturating_sub(1);
+        } else if !rest[..end].ends_with('/') {
+            depth += 1;
+        }
+        if depth > DEEPEST {
+            return true;
+        }
+        rest = &rest[end + 1..];
+    }
+    false
 }
 
 fn has_name(node: Node, namespace: &str, name: &str) -> bool {
@@ -342,30 +396,53 @@ fn pattern_matches(pattern: &str, parts: &[&str]) -> bool {
     !pattern.is_empty() && prefix_matches(&globs, candidates)
 }
 
+/// Whether `globs` match some first parts of the path. `reached[n]` says that the globs so far can
+/// match exactly the first n parts. Steps instead of recursion, as the patterns are not trusted.
 fn prefix_matches(globs: &[&str], parts: &[&str]) -> bool {
-    match globs.split_first() {
-        None => true,
-        Some((&"**", rest)) => {
-            prefix_matches(rest, parts) || parts.split_first().is_some_and(|(_, tail)| prefix_matches(globs, tail))
+    let mut reached = vec![false; parts.len() + 1];
+    reached[0] = true;
+    for glob in globs {
+        if *glob == "**" {
+            let first = reached.iter().position(|r| *r).unwrap_or(reached.len());
+            reached[first..].fill(true);
+        } else {
+            for n in (0..parts.len()).rev() {
+                reached[n + 1] = reached[n] && wildcard_matches(glob, parts[n]);
+            }
+            reached[0] = false;
         }
-        Some((glob, rest)) => parts
-            .split_first()
-            .is_some_and(|(part, tail)| wildcard_matches(glob, part) && prefix_matches(rest, tail)),
+        if !reached.contains(&true) {
+            return false;
+        }
     }
+    true
 }
 
+/// On a mismatch only the last `*` has to take one more character, so this never explodes.
 fn wildcard_matches(glob: &str, name: &str) -> bool {
-    fn matches(glob: &[char], name: &[char]) -> bool {
-        match glob.split_first() {
-            None => name.is_empty(),
-            Some(('*', rest)) => (0..=name.len()).any(|skip| matches(rest, &name[skip..])),
-            Some(('?', rest)) => !name.is_empty() && matches(rest, &name[1..]),
-            Some((c, rest)) => name.first() == Some(c) && matches(rest, &name[1..]),
-        }
-    }
     let glob: Vec<char> = glob.chars().collect();
     let name: Vec<char> = name.chars().collect();
-    matches(&glob, &name)
+    let (mut g, mut n) = (0, 0);
+    // The last star, and where the text after it is assumed to begin.
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match glob.get(g) {
+            Some('*') => {
+                star = Some((g, n));
+                g += 1;
+            }
+            Some(c) if *c == '?' || *c == name[n] => {
+                g += 1;
+                n += 1;
+            }
+            _ => {
+                let Some((at, start)) = star else { return false };
+                star = Some((at, start + 1));
+                (g, n) = (at + 1, start + 1);
+            }
+        }
+    }
+    glob[g..].iter().all(|c| *c == '*')
 }
 
 // ---------- XML output ----------
@@ -473,8 +550,9 @@ fn c4_id(bytes: &[u8]) -> String {
 // ---------- files, host, time ----------
 
 fn write_atomically(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let temp = folder.join(format!(".{name}.{}.tmp", std::process::id()));
-    let result = write_synced(&temp, bytes).and_then(|()| fs::rename(&temp, folder.join(name)));
+    let (temp, mut file) = create_temporary(folder)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let result = written.and_then(|()| fs::rename(&temp, folder.join(name)));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -484,12 +562,6 @@ fn write_atomically(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
-}
-
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 fn hostname() -> io::Result<String> {
@@ -715,6 +787,66 @@ mod tests {
         }
         assert!(pattern_matches("/Clips/*.tmp", &["Clips", "x.tmp"]));
         assert!(!pattern_matches("/Clips/*.tmp", &["Other", "Clips", "x.tmp"]));
+    }
+
+    #[test]
+    fn wildcards_match_like_before() {
+        for (glob, name, expected) in [
+            ("*", "", true),
+            ("a*b*c", "axxbyybc", true),
+            ("a*b*c", "axxbyyb", false),
+            ("*.t?p", "x.tmp", true),
+            ("?", "", false),
+            ("片*", "片段", true),
+            ("ab", "abc", false),
+            ("*ab", "aab", true),
+        ] {
+            assert_eq!(wildcard_matches(glob, name), expected, "{glob} {name}");
+        }
+        for (pattern, path, expected) in [
+            ("a/**/c", "a/c", true),
+            ("a/**/c", "a/b/b/c/d", true),
+            ("a/**/c", "b/a/c", false),
+            ("**/b/", "a/b", false),
+            ("**/b/", "a/b/c", true),
+            ("a/b/c", "a/b", false),
+        ] {
+            assert_eq!(is_ignored(path, &[pattern.to_owned()]), expected, "{pattern} {path}");
+        }
+    }
+
+    #[test]
+    fn hostile_history_neither_hangs_nor_crashes() {
+        let started = std::time::Instant::now();
+        assert!(!is_ignored(&"a".repeat(250), &[format!("{}b", "*a".repeat(100))]));
+        assert!(!is_ignored("a/b", &[format!("{}x", "**/".repeat(200_000))]));
+        assert!(started.elapsed().as_secs() < 5);
+
+        let list = |inside: &str| format!("<hashlist xmlns=\"{MHL_NS}\">{inside}</hashlist>");
+        let pattern = format!("<pattern>{}</pattern>", "*a".repeat(LONGEST_PATTERNS));
+        let long = list(&format!("<processinfo><ignore>{pattern}</ignore></processinfo>"));
+        for (name, content) in [("long", long), ("deep", list(&"<a>".repeat(200_000)))] {
+            let root = test_root(name);
+            fs::create_dir(root.join(FOLDER)).unwrap();
+            fs::write(root.join(FOLDER).join("0001_CARD.mhl"), content).unwrap();
+            assert!(write_generation(&root, &[entry("a.mov", HASH_A)], "1.0", SystemTime::now()).is_err(), "{name}");
+        }
+        let root = test_root("repeated");
+        let first = write_generation(&root, &[entry("a.mov", HASH_A)], "1.0", SystemTime::now()).unwrap();
+        let path = first.file_name().unwrap().to_str().unwrap();
+        let c4 = c4_id(&fs::read(&first).unwrap());
+        let again = || ChainEntry { path: path.to_owned(), c4: c4.clone(), sequence: Some(1) };
+        fs::write(root.join(FOLDER).join(CHAIN_FILE), render_chain(&[again(), again()])).unwrap();
+        assert!(write_generation(&root, &[entry("a.mov", HASH_A)], "1.0", SystemTime::now()).is_err());
+
+        assert!(is_nested_deeply(&"<a b='/>'><!-- </a> --><?x </a>?><![CDATA[</a>]]>".repeat(101)));
+        assert!(!is_nested_deeply(&"<a b='>'/><c>x</c>".repeat(1000)) && !is_nested_deeply(SAMPLE_MHL));
+
+        let root = test_root("linked");
+        let elsewhere = test_root("linked-elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, root.join(FOLDER)).unwrap();
+        assert!(write_generation(&root, &[entry("a.mov", HASH_A)], "1.0", SystemTime::now()).is_err());
+        assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
     }
 
     #[test]

@@ -1,6 +1,5 @@
 //! Reads the camera model from a photo, without decoding it.
 
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -10,7 +9,7 @@ const TAG_MODEL: u16 = 0x0110;
 
 pub fn camera_model(photo: &Path) -> Option<String> {
     let mut start = Vec::new();
-    File::open(photo).ok()?.take(LOOK_AT).read_to_end(&mut start).ok()?;
+    crate::core::uncached::open(photo).ok()?.take(LOOK_AT).read_to_end(&mut start).ok()?;
     find_model(&start)
 }
 

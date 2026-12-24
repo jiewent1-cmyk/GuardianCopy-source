@@ -53,6 +53,7 @@ impl Default for RetryConfig {
 
 #[derive(Clone)]
 pub struct Target<'a> {
+    pub root: &'a Path,
     pub destination: PathBuf,
     pub progress: &'a TargetProgress,
     pub mount: Option<&'a Mount>,
@@ -114,7 +115,7 @@ pub fn copy_with_retry(
         }
         let wanted: Vec<Wanted> = open
             .iter()
-            .map(|i| Wanted { path: &targets[*i].destination, progress: targets[*i].progress })
+            .map(|i| Wanted { root: targets[*i].root, path: &targets[*i].destination, progress: targets[*i].progress })
             .collect();
         let placed = place_file(source, &wanted, config.block_size, config.channel_depth, cancel);
         for (i, result) in open.into_iter().zip(placed) {
@@ -178,7 +179,7 @@ mod tests {
             let targets: Vec<Target> = [dir.join("a/1"), blocker.join("1"), dir.join("c/1")]
                 .into_iter()
                 .zip(&progress)
-                .map(|(destination, progress)| Target { destination, progress, mount: mount.as_ref() })
+                .map(|(destination, progress)| Target { root: &dir, destination, progress, mount: mount.as_ref() })
                 .collect();
             copy_with_retry(source, mount.as_ref(), payload.len() as u64, &targets, &RetryConfig::default(), &AtomicBool::new(false))
                 .into_iter()

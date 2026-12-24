@@ -15,24 +15,29 @@ pub struct HashResult {
 /// BLAKE3 decides whether a copy is good. ASC MHL does not know it, so XXH128 comes along for that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileHash {
+    /// How much was hashed, which is the size of the file.
+    pub bytes: u64,
     pub blake3: String,
     pub xxh128: String,
 }
 
 #[derive(Default)]
 pub struct FileHasher {
+    bytes: u64,
     blake3: blake3::Hasher,
     xxh128: xxhash_rust::xxh3::Xxh3Default,
 }
 
 impl FileHasher {
     pub fn update(&mut self, bytes: &[u8]) {
+        self.bytes += bytes.len() as u64;
         self.blake3.update(bytes);
         self.xxh128.update(bytes);
     }
 
     pub fn finish(&self) -> FileHash {
         FileHash {
+            bytes: self.bytes,
             blake3: self.blake3.finalize().to_hex().to_string(),
             xxh128: format!("{:032x}", self.xxh128.digest128()),
         }

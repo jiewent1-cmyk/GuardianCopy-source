@@ -10,6 +10,7 @@ use std::thread;
 use crate::core::metadata::sync_basic_file_metadata;
 use crate::core::pipeline::{copy_and_verify, hash_file, CopyJob, PipelineError};
 use crate::core::progress::{Phase, TargetProgress};
+use crate::core::safe_path::create_folder;
 use crate::core::stream_engine::FileHash;
 
 const PART_SUFFIX: &str = ".guardiancopy-part";
@@ -27,6 +28,8 @@ pub enum Placed {
 /// Where a target wants the file, and where to report its progress.
 #[derive(Clone, Copy)]
 pub struct Wanted<'a> {
+    /// The target folder that the copy must not leave.
+    pub root: &'a Path,
     pub path: &'a Path,
     pub progress: &'a TargetProgress,
 }
@@ -114,14 +117,14 @@ fn find_spot(
     cancel: &AtomicBool,
     hash_source: &dyn Fn() -> Result<FileHash, PipelineError>,
 ) -> Result<Spot, PipelineError> {
-    if let Some(folder) = target.path.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
+    create_folder(target.root, target.path.parent().unwrap_or(target.root))?;
     remove_leftovers(target.path)?;
+    let wanted = not_a_leftover(target.path);
     let mut number = 1;
-    let mut candidate = target.path.to_path_buf();
+    let mut candidate = wanted.clone();
     while exists(&candidate) {
-        let meta = std::fs::metadata(&candidate).ok();
+        // A link to such a file is no copy of it.
+        let meta = candidate.symlink_metadata().ok();
         if meta.is_some_and(|m| m.is_file() && m.len() == source_len) {
             target.progress.set_phase(Phase::Verifying);
             let hash = hash_source()?;
@@ -130,7 +133,7 @@ fn find_spot(
             }
         }
         number += 1;
-        candidate = numbered(target.path, number);
+        candidate = numbered(&wanted, number);
     }
     Ok(Spot::Free(candidate))
 }
@@ -172,6 +175,17 @@ fn numbered(path: &Path, number: u32) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// A file on the card can be named like an unfinished copy. Its copy gets another name,
+/// or it would be removed as a leftover later.
+fn not_a_leftover(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    // Most drives do not tell upper from lower case.
+    if name.to_string_lossy().to_lowercase().ends_with(PART_SUFFIX) {
+        name.push("_");
+    }
+    path.with_file_name(name)
+}
+
 fn part_path(path: &Path) -> PathBuf {
     let mut name = OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
@@ -208,7 +222,7 @@ mod tests {
     }
 
     fn place(source: &Path, wanted: &Path, cancel: bool) -> Result<Placed, PipelineError> {
-        let target = Wanted { path: wanted, progress: &TargetProgress::default() };
+        let target = Wanted { root: wanted.parent().unwrap(), path: wanted, progress: &TargetProgress::default() };
         let result = place_file(source, &[target], MIN_BLOCK_SIZE, 2, &AtomicBool::new(cancel)).remove(0);
         result.map(|(placed, hash)| {
             assert_eq!(hash.blake3, blake3::hash(&fs::read(source).unwrap()).to_hex().to_string());
@@ -241,6 +255,37 @@ mod tests {
     }
 
     #[test]
+    fn links_on_the_target_are_neither_copies_nor_followed() {
+        let (source, wanted) = setup("links");
+        let out = wanted.parent().unwrap();
+        fs::write(&source, b"new!").unwrap();
+        std::os::unix::fs::symlink(&source, &wanted).unwrap();
+        let second = wanted.with_file_name("a_2.NEF");
+        assert_eq!(place(&source, &wanted, false).unwrap(), Placed::Renamed(second.clone()));
+        assert!(second.symlink_metadata().unwrap().is_file());
+
+        // The whole folder leads back to the source.
+        std::os::unix::fs::symlink(source.parent().unwrap(), out.join("DCIM")).unwrap();
+        let path = out.join("DCIM/a.NEF");
+        let target = Wanted { root: out, path: &path, progress: &TargetProgress::default() };
+        let result = place_file(&source, &[target], MIN_BLOCK_SIZE, 2, &AtomicBool::new(false)).remove(0);
+        assert!(matches!(result, Err(PipelineError::Io(_))));
+        assert_eq!(names(source.parent().unwrap()), ["a.NEF", "out"]);
+    }
+
+    #[test]
+    fn a_file_named_like_an_unfinished_copy_is_kept() {
+        let (source, wanted) = setup("odd_name");
+        fs::write(&source, b"new!").unwrap();
+        let odd = wanted.with_file_name(".A.NEF.GuardianCopy-part");
+        let kept = wanted.with_file_name(".A.NEF.GuardianCopy-part_");
+        assert_eq!(place(&source, &odd, false).unwrap(), Placed::Renamed(kept.clone()));
+        assert_eq!(place(&source, &odd, false).unwrap(), Placed::AlreadyThere(kept.clone()));
+        assert_eq!(place(&source, &wanted.with_file_name("A.NEF"), false).unwrap(), Placed::Copied);
+        assert!(kept.exists());
+    }
+
+    #[test]
     fn targets_in_different_states_are_served_by_one_call() {
         let (source, fresh) = setup("mixed");
         fs::write(&source, b"new!").unwrap();
@@ -251,7 +296,7 @@ mod tests {
             fs::write(path, content).unwrap();
         }
         let progress = TargetProgress::default();
-        let targets = [&present, &taken, &fresh].map(|path| Wanted { path, progress: &progress });
+        let targets = [&present, &taken, &fresh].map(|path| Wanted { root: fresh.parent().unwrap(), path, progress: &progress });
         let placed: Vec<Placed> = place_file(&source, &targets, MIN_BLOCK_SIZE, 2, &AtomicBool::new(false))
             .into_iter()
             .map(|result| result.unwrap().0)

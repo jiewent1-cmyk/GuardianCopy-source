@@ -102,6 +102,15 @@ fn with_app(f: impl FnOnce(&mut App, &MainWindow)) {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    // Held until the end. Two copies of the app would overwrite each other's settings and lists.
+    let _lock = match lock_app() {
+        Ok(lock) => lock,
+        Err(AlreadyRunning) => {
+            let text = "GuardianCopy 已经在运行，请使用打开的窗口。多张卡可以排队拷贝。";
+            rfd::MessageDialog::new().set_title("GuardianCopy").set_description(text).show();
+            return Ok(());
+        }
+    };
     let ui = MainWindow::new()?;
     ui.set_version_text(format!("v{}", env!("CARGO_PKG_VERSION")).into());
 
@@ -227,15 +236,13 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
     ui.on_open_report(|| {
-        with_app(|_, ui| {
-            let _ = std::process::Command::new("open").arg(ui.get_report_path().as_str()).spawn();
+        with_app(|app, ui| {
+            app.open_report(Path::new(ui.get_report_path().as_str()));
         });
     });
 
     ui.on_open_history(show_history);
-    ui.on_open_path(|path| {
-        let _ = std::process::Command::new("open").arg(path.as_str()).spawn();
-    });
+    ui.on_open_path(|path| with_app(|app, _| app.open_report(Path::new(path.as_str()))));
 
     load_volumes();
     let volume_timer = Timer::default();
@@ -324,6 +331,30 @@ fn settings_path() -> Option<PathBuf> {
     history_path().map(|path| path.with_file_name("settings.json"))
 }
 
+struct AlreadyRunning;
+
+/// Only another running copy is a reason to stop; without a lock file the app works as well.
+fn lock_app() -> Result<Option<std::fs::File>, AlreadyRunning> {
+    history_path().map_or(Ok(None), |path| lock_file(&path.with_file_name("lock")))
+}
+
+fn lock_file(path: &Path) -> Result<Option<std::fs::File>, AlreadyRunning> {
+    use rustix::fs::{flock, FlockOperation};
+    let _ = path.parent().map(std::fs::create_dir_all);
+    let Ok(file) = std::fs::File::options().create(true).append(true).open(path) else { return Ok(None) };
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(AlreadyRunning),
+        _ => Ok(Some(file)),
+    }
+}
+
+/// The drive may be a different one by now, so whatever has the report's name is not just opened:
+/// a link could start a program.
+fn is_report(path: &Path) -> bool {
+    let known = path.extension().is_some_and(|e| ["pdf", "txt", "md"].iter().any(|k| e == *k));
+    known && path.is_absolute() && path.symlink_metadata().is_ok_and(|m| m.is_file())
+}
+
 /// Ejects the whole card, off the UI thread because macOS may take a while.
 fn eject(volume: PathBuf) {
     std::thread::spawn(move || {
@@ -344,10 +375,18 @@ fn eject(volume: PathBuf) {
 /// Shows a system notification. Best effort: the window says the same.
 fn notify(title: &str, text: &str) {
     const SCRIPT: &str =
-        "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\"\nend run";
-    let mut command = std::process::Command::new("/usr/bin/osascript");
-    command.args(["-e", SCRIPT, title, text]);
+        "on run argv\ndisplay notification (item 3 of argv) with title (item 2 of argv) sound name \"Glass\"\nend run";
+    let mut command = script_command(SCRIPT, title, text);
     std::thread::spawn(move || command.output());
+}
+
+/// The texts are items 2 and 3 of `argv`. They contain names from the card, and one that starts
+/// with "-e" would be run as a script if it could be taken for an option. Options end at the
+/// first word that is none, which is always item 1.
+fn script_command(script: &str, title: &str, text: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/osascript");
+    command.args(["-e", script, "GuardianCopy", title, text]);
+    command
 }
 
 fn show_history() {
@@ -377,13 +416,14 @@ fn history_row(record: &Record) -> HistoryRow {
     let targets: Vec<String> = record.targets.iter().map(|t| folder_name(t)).collect();
     let result = match record.safety {
         Safety::Safe if record.recheck => "复查完好".to_string(),
+        Safety::FolderOnly if record.recheck => format!("复查：{}", record.detail),
         _ if record.recheck => format!("复查有问题：{}", record.detail),
         Safety::Safe => "两块盘以上，已校验".to_string(),
         Safety::OneDisk => "已校验，只有一份备份".to_string(),
         Safety::FolderOnly => "已校验，只拷了文件夹".to_string(),
         Safety::Unsafe => format!("不完整：{}", record.detail),
     };
-    let report = record.report.as_ref().filter(|path| path.exists());
+    let report = record.report.as_ref().filter(|path| is_report(path));
     HistoryRow {
         time: history::local_time(record.ended).into(),
         name: record.source.as_str().into(),
@@ -518,7 +558,8 @@ impl App {
 
     /// Starts a queued card once it is scanned, or skips it when it cannot be copied.
     fn drive_queue(&mut self, ui: &MainWindow) {
-        if !self.auto_start {
+        // While the rules are being changed, the file names and the space check are those of the old ones.
+        if !self.auto_start || ui.get_rules_shown() {
             return;
         }
         if ui.get_can_start() {
@@ -1077,6 +1118,13 @@ impl App {
         std::thread::spawn(move || session.run());
     }
 
+    fn open_report(&self, path: &Path) {
+        let opened = is_report(path) && std::process::Command::new("/usr/bin/open").arg(path).spawn().is_ok();
+        if !opened {
+            self.push_log(Duration::ZERO, 2, format!("报告打不开，可能已被移动或替换：{}", path.display()));
+        }
+    }
+
     fn push_log(&self, at: Duration, level: i32, text: String) {
         self.log_model.insert(0, LogRow { time: clock_text(at).into(), text: text.into(), level });
     }
@@ -1334,6 +1382,7 @@ impl App {
         let (stage, text) = match (finish.interrupted, failed) {
             (false, _) if session.is_recheck() => match failed {
                 0 if whole => (3, "全部完好"),
+                0 if finish.verdict.safety == Safety::FolderOnly => (3, "清单里的完好"),
                 0 => (4, "没有查完"),
                 _ => (4, "有文件损坏"),
             },
@@ -1457,6 +1506,32 @@ fn clock_text(time: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_from_the_card_are_not_taken_for_script_options() {
+        let marker = std::env::temp_dir().join(format!("guardiancopy_script_{}", std::process::id()));
+        let title = format!("-eproperty p:(do shell script \"touch {}\") -- 完好", marker.display());
+        let output = script_command("on run argv\nreturn item 2 of argv\nend run", &title, "-l x").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), title);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn only_a_real_report_is_opened_and_only_one_copy_runs() {
+        let dir = std::env::temp_dir().join(format!("guardiancopy_open_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Evil.app")).unwrap();
+        std::os::unix::fs::symlink(dir.join("Evil.app"), dir.join("a.pdf")).unwrap();
+        std::fs::write(dir.join("b.pdf"), b"%PDF").unwrap();
+        std::fs::write(dir.join("c.command"), b"").unwrap();
+        let openable = |name: &str| is_report(&dir.join(name));
+        assert!(openable("b.pdf") && !openable("a.pdf") && !openable("c.command") && !openable("Evil.app"));
+
+        let first = lock_file(&dir.join("lock"));
+        assert!(matches!(first, Ok(Some(_))) && lock_file(&dir.join("lock")).is_err());
+        drop(first);
+        assert!(lock_file(&dir.join("lock")).is_ok());
+    }
 
     #[test]
     fn formats_values_for_the_dashboard() {

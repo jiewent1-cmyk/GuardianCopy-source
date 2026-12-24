@@ -97,21 +97,68 @@ impl Mount {
     }
 }
 
-/// Names the physical disk (or the server) that holds `path`. Two volumes on one disk are lost together.
+/// Names the physical disk that holds `path`. Two volumes on one disk are lost together, so `None`
+/// means that nobody can tell, and all servers count as one: the same one can have several names.
 pub fn physical_disk(path: &Path) -> Option<String> {
+    disk_below(path, 0)
+}
+
+fn disk_below(path: &Path, images: usize) -> Option<String> {
     let stat = rustix::fs::statfs(path).ok()?;
-    // SAFETY: the kernel fills in a NUL-terminated name.
-    let device = unsafe { CStr::from_ptr(stat.f_mntfromname.as_ptr()) }.to_string_lossy().into_owned();
-    let Some(partition) = device.strip_prefix("/dev/") else {
-        // "//user@server/share"
-        let server = device.trim_start_matches('/').split('/').next()?;
-        return Some(server.rsplit('@').next().unwrap_or(server).to_lowercase());
-    };
-    // An APFS volume is on a virtual disk of its own; its physical store tells the real one.
-    let info = std::process::Command::new("/usr/sbin/diskutil").args(["info", "-plist", &device]).output();
-    let info = info.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    let store = plist_string(&info, "APFSPhysicalStore").or_else(|| plist_string(&info, "ParentWholeDisk"));
-    Some(whole_disk(store.unwrap_or(partition)).to_string())
+    // SAFETY: the kernel fills in NUL-terminated names.
+    let text = |name: &[libc::c_char]| unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned();
+    let device = text(&stat.f_mntfromname);
+    if !device.starts_with("/dev/") {
+        return is_remote(&text(&stat.f_fstypename), &device).then(|| "network".to_string());
+    }
+    let info = output_of("/usr/sbin/diskutil", &["info", "-plist", &device])?;
+    let whole = whole_disk(backing_store(&info)?);
+    if plist_string(&info, "BusProtocol") != Some("Disk Image") {
+        return Some(whole.to_string());
+    }
+    // The disk that counts is the one with the image file on it. An image can be inside another one.
+    let list = output_of("/usr/bin/hdiutil", &["info", "-plist"])?;
+    let file = image_file(&list, whole).filter(|_| images < 8)?;
+    disk_below(&file, images + 1)
+}
+
+/// An APFS volume is on a virtual disk of its own; its physical store tells the real one.
+fn backing_store(info: &str) -> Option<&str> {
+    plist_string(info, "APFSPhysicalStore").or_else(|| plist_string(info, "ParentWholeDisk"))
+}
+
+fn output_of(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program).args(args).output().ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Encrypted vaults and the like are mounted as if they were on a server, but are on this Mac.
+fn is_remote(kind: &str, device: &str) -> bool {
+    let server = device.trim_start_matches('/').split('/').next().unwrap_or_default().to_lowercase();
+    let host = server.rsplit('@').next().unwrap_or_default();
+    let first = |name: &str| name.split(['.', ':']).next().unwrap_or_default().to_lowercase();
+    let this_mac = rustix::system::uname().nodename().to_string_lossy().into_owned();
+    let local = ["localhost", "127.", "[::1]", "::1"].iter().any(|own| host.starts_with(own))
+        || first(host) == first(&this_mac);
+    // WebDAV is left out: that is how vault programs mount local folders.
+    ["smbfs", "nfs", "afpfs"].contains(&kind) && !local && !server.contains("fuse")
+}
+
+/// Finds the file behind the disk image that is attached as `disk` in the output of `hdiutil info`.
+fn image_file(list: &str, disk: &str) -> Option<PathBuf> {
+    let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    let document = roxmltree::Document::parse_with_options(list, options).ok()?;
+    let value = |key: roxmltree::Node| key.next_sibling_element()?.text().map(str::to_string);
+    let is_key = |node: &roxmltree::Node, name: &str| node.has_tag_name("key") && node.text() == Some(name);
+    let device = format!("/dev/{disk}");
+    let entry = document.descendants().find(|n| is_key(n, "dev-entry") && value(*n).as_ref() == Some(&device))?;
+    // The innermost dictionary around it that names a file.
+    entry.ancestors().find_map(|dict| {
+        let named = |name| dict.children().find(|n| is_key(n, name));
+        // With a shadow file the image itself is not what is written to.
+        let path = named("image-path").filter(|_| named("shadow-path").is_none())?;
+        value(path).map(PathBuf::from)
+    })
 }
 
 fn plist_string<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
@@ -179,7 +226,7 @@ pub fn space_need(root: &Path, files: impl Iterator<Item = (PathBuf, u64)>) -> s
     let stat = rustix::fs::statfs(root)?;
     let block = u64::from(stat.f_bsize).max(1);
     let missing = files
-        .filter(|(path, bytes)| !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == *bytes))
+        .filter(|(path, bytes)| !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == *bytes))
         // Even a tiny file takes a whole block, which is megabytes on some exFAT drives.
         .map(|(_, bytes)| bytes.div_ceil(block) * block)
         .sum();
@@ -202,6 +249,39 @@ mod tests {
         assert_eq!(physical_disk(&std::env::temp_dir()), Some(system));
     }
 
+    #[test]
+    fn a_disk_image_is_traced_to_its_file() {
+        let list = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>images</key><array>
+<dict><key>image-path</key><string>/a.dmg</string><key>system-entities</key><array>
+  <dict><key>dev-entry</key><string>/dev/disk4</string></dict></array></dict>
+<dict><key>image-path</key><string>/Volumes/T7/b &amp; c.sparsebundle</string><key>system-entities</key><array>
+  <dict><key>dev-entry</key><string>/dev/disk5</string></dict>
+  <dict><key>dev-entry</key><string>/dev/disk5s1</string></dict></array></dict>
+</array></dict></plist>"#;
+        assert_eq!(image_file(list, "disk5"), Some("/Volumes/T7/b & c.sparsebundle".into()));
+        assert_eq!(image_file(list, "disk4"), Some("/a.dmg".into()));
+        assert_eq!(image_file(list, "disk6"), None);
+        assert_eq!(image_file("", "disk4"), None);
+    }
+
+    #[test]
+    fn only_real_servers_count_as_another_place() {
+        assert!(is_remote("smbfs", "//me@nas.local/photos") && is_remote("nfs", "nas:/photos"));
+        for (kind, device) in [
+            ("nfs", "fuse-t:/Vault"),
+            ("nfs", "localhost:/Vault"),
+            ("smbfs", "//me@127.0.0.1/x"),
+            ("macfuse", "Vault@macfuse0"),
+            ("webdav", "http://localhost:42427/x/Vault/"),
+            ("devfs", "devfs"),
+        ] {
+            assert!(!is_remote(kind, device), "{device}");
+        }
+        let this_mac = rustix::system::uname().nodename().to_string_lossy().into_owned();
+        assert!(!is_remote("smbfs", &format!("//me@{this_mac}/x")));
+    }
 
     #[test]
     fn folders_on_one_volume_share_its_space() {
