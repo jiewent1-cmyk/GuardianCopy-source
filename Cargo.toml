@@ -3,7 +3,7 @@ name = "memory-copy-tool"
 version = "0.7.1"
 edition = "2021"
 description = "GuardianCopy industrial secure memory card copy tool"
-license = "Proprietary"
+license = "MIT"
 repository = "https://github.com/jiewent1-cmyk/GuardianCopy"
 
 [dependencies]
