@@ -1076,6 +1076,9 @@ mod tests {
     fn an_unplugged_target_is_owed_each_file_once() {
         let (source, a, b) = (temp_dir("owed_src"), temp_dir("owed_a"), temp_dir("owed_b"));
         fs::write(source.join("1.NEF"), b"data").unwrap();
+        // An old photo, so that a copy written to during this test has a clearly different date.
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options().write(true).open(source.join("1.NEF")).unwrap().set_modified(old).unwrap();
         let mut session = Session::new(source.clone(), vec![a.clone(), b.clone()], scan_all(&source), Vec::new());
         session.target_mounts[0] = Some(Mount::unplugged());
         let mut work = Work {
